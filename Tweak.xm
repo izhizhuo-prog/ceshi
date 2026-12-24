@@ -2,22 +2,21 @@
 #import <Vision/Vision.h>
 
 // ============================================================
-//  TikTok 自动上下播 —— 识别文字再点击（泰文版）
-//  逻辑：每 2 秒截屏 -> Vision OCR(泰+英+中) -> 命中关键词 ->
-//        按识别到的文字位置模拟点击
-//  当前规则：识别到「เริ่ม LIVE / LIVE 大按钮」自动点它开播
-//  下播规则：等拿到直播中界面截图后再补
+//  TikTok 自动上下播 —— 手机点浮条自设时间 + 到点执行（泰文版）
+//
+//  用法：注入一次后，屏幕顶部会出现一条 [SN] 浮条，
+//        点它 → 输入「每隔几小时执行一次」（如 2 = 每2小时，0.5 = 半小时）
+//        → 到点自动点一次开播按钮，之后按同样间隔循环。
+//        以后想改时间，随时点浮条重新输入，无需重新编译注入。
+//
+//  平时只安静看屏幕（每 10 秒识别一次，绝不乱点），
+//  只有到点了才真正点击一次。
 // ============================================================
 
-static BOOL kSNEnabled = YES;
-static NSTimeInterval kSNScanInterval   = 2.0;
-static NSTimeInterval kSNActionCooldown = 8.0;   // 点一次后冷却，防重复点
+static double kSNDefaultIntervalHours = 3.0;      // 首次默认间隔（可点浮条改）
+static NSTimeInterval kSNScanInterval = 10.0;     // 每 10 秒看一眼屏幕（只识别，不点击）
+static NSString * const kSNIntervalKey = @"sn_interval_hours";
 
-// 规则表
-// keyword : 要识别的文字
-// action  : @"tap" 点击 / @"log" 只记录
-// minY,maxY : 命中框中心 Y 占屏高的比例范围（0=顶, 1=底），可省略
-// minW     : 命中框最小宽度占屏宽比例（用来锁定"大按钮"），可省略
 static NSArray<NSDictionary *> *SNRules(void) {
     return @[
         // 开播红色大按钮「เริ่ม LIVE」：位于屏幕下半部、宽按钮
@@ -31,7 +30,7 @@ static NSArray<NSDictionary *> *SNRules(void) {
     ];
 }
 
-#pragma mark - 日志 + 屏幕浮层
+#pragma mark - 日志
 
 static void SNWriteLog(NSString *line) {
     NSString *ts = [NSDateFormatter localizedStringFromDate:[NSDate date]
@@ -54,41 +53,31 @@ static void SNWriteLog(NSString *line) {
     NSLog(@"[SN] %@", line);
 }
 
-static UIWindow *kSNOverlayWindow = nil;
-static UILabel  *kSNOverlayLabel  = nil;
+#pragma mark - 穿透容器：只有浮条按钮能点，其余区域穿透给 TikTok
 
-static void SNShowOnScreen(NSString *text) {
-    dispatch_async(dispatch_get_main_queue(), ^{
-        if (!kSNOverlayWindow) {
-            UIWindow *win = [[UIWindow alloc] initWithFrame:UIScreen.mainScreen.bounds];
-            win.windowLevel = UIWindowLevelStatusBar + 100.0;
-            win.userInteractionEnabled = NO;
-            win.backgroundColor = [UIColor clearColor];
-            UIView *bg = [[UIView alloc] initWithFrame:CGRectMake(10, 44,
-                                win.bounds.size.width - 20, 110)];
-            bg.backgroundColor = [[UIColor blackColor] colorWithAlphaComponent:0.72];
-            bg.layer.cornerRadius = 8;
-            UILabel *lab = [[UILabel alloc] initWithFrame:CGRectInset(bg.bounds, 10, 8)];
-            lab.textColor = [UIColor whiteColor];
-            lab.font = [UIFont systemFontOfSize:13];
-            lab.numberOfLines = 0;
-            lab.lineBreakMode = NSLineBreakByWordWrapping;
-            [bg addSubview:lab];
-            [win addSubview:bg];
-            kSNOverlayLabel = lab;
-            kSNOverlayWindow = win;
-            win.hidden = NO;
-        }
-        kSNOverlayLabel.text = [@"[SN 识别] " stringByAppendingString:text];
-    });
+@interface SNOverlayView : UIView
+@property (nonatomic, weak) UIView *tapTarget;
+@end
+
+@implementation SNOverlayView
+- (UIView *)hitTest:(CGPoint)point withEvent:(UIEvent *)event {
+    if (self.tapTarget && !self.tapTarget.hidden &&
+        CGRectContainsPoint(self.tapTarget.frame, point)) {
+        return self.tapTarget;
+    }
+    return nil;   // 其余地方不拦截，交给下面的 TikTok
 }
+@end
 
 #pragma mark - 引擎
 
 @interface SNAutomationEngine : NSObject
-@property (nonatomic, strong) NSTimer *timer;
-@property (nonatomic, strong) NSMutableDictionary<NSString *, NSDate *> *lastFire;
-@property (nonatomic, assign) NSInteger tapCount;
+@property (nonatomic, strong) NSTimer   *timer;
+@property (nonatomic, strong) NSDate    *fireDate;   // 下一次执行时刻
+@property (nonatomic, assign) NSInteger  tapCount;
+@property (nonatomic, strong) UIWindow  *overlayWindow;
+@property (nonatomic, strong) UIButton  *overlayBtn;
+@property (nonatomic, strong) UILabel   *overlayLabel;
 + (instancetype)shared;
 - (void)scheduleScan;
 @end
@@ -100,22 +89,137 @@ static void SNShowOnScreen(NSString *text) {
     static dispatch_once_t once;
     dispatch_once(&once, ^{
         e = [[self alloc] init];
-        e.lastFire = [NSMutableDictionary dictionary];
         e.tapCount = 0;
     });
     return e;
 }
 
+- (double)intervalHours {
+    double h = [NSUserDefaults.standardUserDefaults doubleForKey:kSNIntervalKey];
+    return h > 0 ? h : kSNDefaultIntervalHours;
+}
+
+- (NSTimeInterval)actionInterval {
+    return [self intervalHours] * 3600.0;
+}
+
 - (void)scheduleScan {
-    if (!kSNEnabled) return;
     if (self.timer.valid) return;
+    if (!self.fireDate) {
+        self.fireDate = [NSDate dateWithTimeIntervalSinceNow:[self actionInterval]];
+    }
+    [self ensureOverlay];
     self.timer = [NSTimer scheduledTimerWithTimeInterval:kSNScanInterval
                                                  target:self
                                                selector:@selector(scanOnce)
                                                userInfo:nil
                                                 repeats:YES];
-    SNWriteLog(@"自动化引擎已启动（泰文识别 + 自动点击开播）");
+    SNWriteLog([NSString stringWithFormat:@"已启动：每 %.1f 小时执行一次（点顶部浮条可改时间）", [self intervalHours]]);
 }
+
+#pragma mark 浮条 UI
+
+- (void)ensureOverlay {
+    if (self.overlayWindow) return;
+    UIWindow *win = [[UIWindow alloc] initWithFrame:UIScreen.mainScreen.bounds];
+    win.windowLevel = UIWindowLevelStatusBar + 100.0;
+    win.backgroundColor = [UIColor clearColor];
+    win.hidden = NO;   // 不 makeKeyAndVisible，避免抢 TikTok 的 keyWindow
+
+    SNOverlayView *root = [[SNOverlayView alloc] initWithFrame:win.bounds];
+    root.backgroundColor = [UIColor clearColor];
+
+    CGFloat w = win.bounds.size.width;
+    UIButton *btn = [UIButton buttonWithType:UIButtonTypeCustom];
+    btn.frame = CGRectMake(10, 44, w - 20, 34);
+    btn.backgroundColor = [[UIColor blackColor] colorWithAlphaComponent:0.78];
+    btn.layer.cornerRadius = 8;
+    btn.titleLabel.font = [UIFont systemFontOfSize:12];
+    btn.titleLabel.numberOfLines = 1;
+    [btn setTitleColor:[UIColor whiteColor] forState:UIControlStateNormal];
+    [btn addTarget:self action:@selector(openTimePicker)
+          forControlEvents:UIControlEventTouchUpInside];
+    [root addSubview:btn];
+    root.tapTarget = btn;
+
+    UILabel *lab = [[UILabel alloc] initWithFrame:CGRectMake(10, 82, w - 20, 76)];
+    lab.backgroundColor = [[UIColor blackColor] colorWithAlphaComponent:0.65];
+    lab.layer.cornerRadius = 8;
+    lab.textColor = [UIColor whiteColor];
+    lab.font = [UIFont systemFontOfSize:11];
+    lab.numberOfLines = 0;
+    lab.lineBreakMode = NSLineBreakByWordWrapping;
+    lab.userInteractionEnabled = NO;
+    [root addSubview:lab];
+
+    [win addSubview:root];
+    self.overlayBtn = btn;
+    self.overlayLabel = lab;
+    self.overlayWindow = win;
+}
+
+- (NSString *)countdownText {
+    NSTimeInterval remain = [self.fireDate timeIntervalSinceDate:[NSDate date]];
+    if (remain < 0) remain = 0;
+    long totalMin = (long)remain / 60;
+    long h = totalMin / 60;
+    long m = totalMin % 60;
+    return [NSString stringWithFormat:@"下次执行：%ld小时%02ld分后", h, m];
+}
+
+- (void)updateOverlayWithText:(NSString *)ocrText {
+    dispatch_async(dispatch_get_main_queue(), ^{
+        [self ensureOverlay];
+        double hours = [self intervalHours];
+        NSString *btnTitle = [NSString stringWithFormat:@"[SN] %@ · 点此改时间", [self countdownText]];
+        [self.overlayBtn setTitle:btnTitle forState:UIControlStateNormal];
+        self.overlayLabel.text = [NSString stringWithFormat:@"每 %.1f 小时执行一次\n%@", hours, ocrText];
+    });
+}
+
+#pragma mark 点浮条 → 弹出输入时间
+
+- (UIViewController *)topViewController {
+    UIWindow *key = UIApplication.sharedApplication.keyWindow;
+    if (!key) key = UIApplication.sharedApplication.windows.firstObject;
+    UIViewController *vc = key.rootViewController;
+    while (vc.presentedViewController) vc = vc.presentedViewController;
+    return vc;
+}
+
+- (void)openTimePicker {
+    UIViewController *presenter = [self topViewController];
+    if (!presenter) return;
+
+    UIAlertController *ac = [UIAlertController
+        alertControllerWithTitle:@"设置执行时间"
+        message:@"每隔几小时点一次开播？\n例如 2 = 每2小时，0.5 = 半小时（填小数可快速测试）"
+        preferredStyle:UIAlertControllerStyleAlert];
+    [ac addTextFieldWithConfigurationHandler:^(UITextField * _Nonnull tf) {
+        tf.keyboardType = UIKeyboardTypeDecimalPad;
+        tf.placeholder = @"小时数";
+        tf.text = [NSString stringWithFormat:@"%g", [self intervalHours]];
+    }];
+    UIAlertAction *cancel = [UIAlertAction actionWithTitle:@"取消"
+        style:UIAlertActionStyleCancel handler:nil];
+    UIAlertAction *ok = [UIAlertAction actionWithTitle:@"确定"
+        style:UIAlertActionStyleDefault handler:^(UIAlertAction * _Nonnull a) {
+            double h = [ac.textFields.firstObject.text doubleValue];
+            if (h <= 0) {
+                SNWriteLog(@"输入的时间无效，已忽略");
+                return;
+            }
+            [NSUserDefaults.standardUserDefaults setDouble:h forKey:kSNIntervalKey];
+            [NSUserDefaults.standardUserDefaults synchronize];
+            self.fireDate = [NSDate dateWithTimeIntervalSinceNow:h * 3600.0];
+            SNWriteLog([NSString stringWithFormat:@"用户设定：每 %.2f 小时执行一次，下次 %.0f 分钟后", h, h * 60.0]);
+        }];
+    [ac addAction:cancel];
+    [ac addAction:ok];
+    [presenter presentViewController:ac animated:YES completion:nil];
+}
+
+#pragma mark 截屏 + OCR
 
 - (UIImage *)captureScreen {
     UIWindow *window = nil;
@@ -148,7 +252,6 @@ static void SNShowOnScreen(NSString *text) {
             completion(items);
         }];
     req.recognitionLevel = VNRequestTextRecognitionLevelAccurate;
-    // 泰文 + 英文 + 中文（TikTok 泰文界面关键）
     req.recognitionLanguages = @[@"th-TH", @"en-US", @"zh-Hans"];
     req.usesLanguageCorrection = YES;
     VNImageRequestHandler *handler = [[VNImageRequestHandler alloc] initWithCGImage:cg options:@{}];
@@ -158,11 +261,12 @@ static void SNShowOnScreen(NSString *text) {
 }
 
 - (void)matchRulesWithItems:(NSArray<NSDictionary *> *)items inSize:(CGSize)size {
+    // 没到设定时间：只看不点
+    if ([[NSDate date] timeIntervalSinceDate:self.fireDate] < 0) return;
+
     for (NSDictionary *rule in SNRules()) {
         NSString *keyword = rule[@"keyword"];
         NSString *action  = rule[@"action"];
-        NSDate *last = self.lastFire[keyword];
-        if (last && [[NSDate date] timeIntervalSinceDate:last] < kSNActionCooldown) continue;
 
         for (NSDictionary *item in items) {
             NSString *text = item[@"text"];
@@ -181,13 +285,14 @@ static void SNShowOnScreen(NSString *text) {
             if (rule[@"maxY"] && cy / size.height > [rule[@"maxY"] floatValue]) continue;
             if (rule[@"minW"] && w / size.width  < [rule[@"minW"] floatValue]) continue;
 
-            SNWriteLog([NSString stringWithFormat:@"命中「%@」->「%@」 中心(%.0f,%.0f)",
+            SNWriteLog([NSString stringWithFormat:@"到点触发「%@」->「%@」 中心(%.0f,%.0f)",
                         keyword, text, cx, cy]);
-            self.lastFire[keyword] = [NSDate date];
+            // 点完排下一次（按同样间隔循环）
+            self.fireDate = [NSDate dateWithTimeIntervalSinceNow:[self actionInterval]];
             if ([action isEqualToString:@"tap"]) {
                 [self tapAtPoint:CGPointMake(cx, cy)];
             }
-            break;
+            return;   // 一次只点一个
         }
     }
 }
@@ -251,11 +356,9 @@ static void SNShowOnScreen(NSString *text) {
             dispatch_async(dispatch_get_main_queue(), ^{
                 NSMutableArray *texts = [NSMutableArray array];
                 for (NSDictionary *i in items) [texts addObject:i[@"text"]];
-                if (texts.count) {
-                    NSString *joined = [texts componentsJoinedByString:@" | "];
-                    SNWriteLog([@"识别: " stringByAppendingString:joined]);
-                    SNShowOnScreen(joined);
-                }
+                NSString *joined = texts.count ? [texts componentsJoinedByString:@" | "] : @"(无文字)";
+                SNWriteLog([@"识别: " stringByAppendingString:joined]);
+                [weakSelf updateOverlayWithText:joined];
                 [weakSelf matchRulesWithItems:items inSize:img.size];
             });
         }];
