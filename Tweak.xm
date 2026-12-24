@@ -16,7 +16,7 @@
 
 #pragma mark - 可调参数（真机调试主要改这里）
 
-static NSTimeInterval kSNHeartbeat      = 3.0;    // 心跳：只刷新倒计时/判断到点，不 OCR
+static NSTimeInterval kSNHeartbeat      = 1.0;    // 心跳：每秒刷新倒计时/判断到点，不 OCR
 static NSTimeInterval kSNViolationGap   = 900.0;  // 违规检测：每 15 分钟扫一次（只扫中间弹窗区）
 static NSTimeInterval kSNTapGap         = 1.5;    // 两次点击最小间隔，防连点
 static double kSNDefaultCloseMin      = 120.0;   // 默认下播：120 分钟后
@@ -108,7 +108,8 @@ static void SNWriteLog(NSString *line) {
 @property (nonatomic, strong) NSDate  *lastViolationTime;
 @property (nonatomic, strong) NSDate  *lastViolationScan; // 上次违规检测时刻（15 分钟一次）
 @property (nonatomic, assign) BOOL     scanning;         // 防重入：上一轮 OCR 没完不启动下一轮
-@property (nonatomic, strong) SNOverlayView *overlayContainer; // 挂到 TikTok 主窗口上的穿透容器
+@property (nonatomic, strong) UIWindow *overlayWindow;   // 独立悬浮窗口（不抢 keyWindow）
+@property (nonatomic, strong) SNOverlayView *overlayContainer; // 穿透容器
 @property (nonatomic, strong) UIButton *iconBtn;          // 收起态小圆图标
 @property (nonatomic, strong) UIView   *panel;            // 展开态精致面板
 @property (nonatomic, strong) UILabel  *statusLabel;      // 面板里的倒计时/状态
@@ -160,12 +161,14 @@ static void SNWriteLog(NSString *line) {
 
 #pragma mark - 浮条 UI
 
-// 找 TikTok 主窗口（不新建独立 UIWindow，避免干扰触摸分发）
+// 找 TikTok 主窗口（排除我们自己的悬浮窗口）
 - (UIWindow *)baseWindow {
     for (UIWindow *w in UIApplication.sharedApplication.windows) {
+        if (w == self.overlayWindow) continue;
         if (w.isKeyWindow && !w.hidden) return w;
     }
     for (UIWindow *w in UIApplication.sharedApplication.windows) {
+        if (w == self.overlayWindow) continue;
         if (!w.hidden) return w;
     }
     return nil;
@@ -226,7 +229,8 @@ static void SNWriteLog(NSString *line) {
     UILabel *status = [[UILabel alloc] init];
     status.backgroundColor = [UIColor colorWithRed:0.96 green:0.98 blue:0.96 alpha:1];
     status.layer.cornerRadius = 10;
-    status.font = [UIFont boldSystemFontOfSize:13];
+    status.font = [UIFont boldSystemFontOfSize:12];
+    status.numberOfLines = 2;   // 两行：下播倒计时 + 重开倒计时
     status.textColor = [UIColor colorWithRed:0.12 green:0.52 blue:0.28 alpha:1];
     status.textAlignment = NSTextAlignmentCenter;
     [panel addSubview:status];
@@ -334,17 +338,17 @@ static void SNWriteLog(NSString *line) {
     // 小圆图标：右侧靠上
     self.iconBtn.frame = CGRectMake(w - 50, h * 0.22, 36, 36);
 
-    // 面板：居中，宽 w-40，高 320
+    // 面板：居中，宽 w-40，高 344
     CGFloat pw = w - 40;
-    CGFloat ph = 320;
+    CGFloat ph = 344;
     self.panel.frame = CGRectMake(20, (h - ph) * 0.40, pw, ph);
 
     [self.panel viewWithTag:100].frame = CGRectMake(18, 16, 160, 24);       // 标题
     [self.panel viewWithTag:101].frame = CGRectMake(pw - 48, 12, 32, 32);   // X
-    self.statusLabel.frame = CGRectMake(16, 50, pw - 32, 34);
+    self.statusLabel.frame = CGRectMake(16, 50, pw - 32, 48);   // 两行倒计时
 
     UIView *card = [self.panel viewWithTag:102];
-    card.frame = CGRectMake(16, 94, pw - 32, 140);
+    card.frame = CGRectMake(16, 108, pw - 32, 140);
     CGFloat fieldW = 108;
     CGFloat fx = pw - 32 - fieldW - 12;
     [card viewWithTag:103].frame = CGRectMake(14, 16, fx - 22, 28);   // 下播标签
@@ -353,43 +357,68 @@ static void SNWriteLog(NSString *line) {
     [card viewWithTag:106].frame = CGRectMake(fx, 62, fieldW, 34);    // 重开输入框
     [card viewWithTag:107].frame = CGRectMake(10, 110, pw - 52, 22);  // 提示
 
-    self.saveBtn.frame = CGRectMake(16, 246, pw - 32, 46);
-    self.reenableBtn.frame = CGRectMake(16, 246, pw - 32, 46);
-    self.stepLabel.frame = CGRectMake(16, 294, pw - 32, 20);
+    self.saveBtn.frame = CGRectMake(16, 260, pw - 32, 46);
+    self.reenableBtn.frame = CGRectMake(16, 260, pw - 32, 46);
+    self.stepLabel.frame = CGRectMake(16, 310, pw - 32, 24);
 }
 
 - (void)ensureOverlay {
-    UIWindow *win = [self baseWindow];
-    if (!win) return;
+    if (self.overlayWindow) return;   // 已建好，不重复创建
 
-    // 浮条挂到主窗口上，容器本身用 hitTest 穿透，只有小图标 / 面板能吃点击
-    SNOverlayView *root = self.overlayContainer;
-    if (!root) {
-        root = [[SNOverlayView alloc] initWithFrame:win.bounds];
-        root.backgroundColor = [UIColor clearColor];
-        [self buildOverlayUIInRoot:root];
-        self.overlayContainer = root;
+    UIWindow *base = [self baseWindow];
+    if (!base) return;
+
+    // 独立悬浮窗口：iOS 悬浮控件标准做法，不挂到 TikTok 主窗口，避免被它的手势/视图层级拦截
+    UIWindow *win = [[UIWindow alloc] initWithFrame:base.bounds];
+    win.windowLevel = UIWindowLevelStatusBar + 100.0;
+    win.backgroundColor = [UIColor clearColor];
+    win.userInteractionEnabled = YES;   // 确保悬浮窗口本身能接收触摸
+    if (@available(iOS 13.0, *)) {
+        if (base.windowScene) {
+            win.windowScene = base.windowScene;   // 关联正确的 scene，触摸分发才可靠
+        }
     }
-    root.frame = win.bounds;
+    win.hidden = NO;   // 不 makeKeyAndVisible，避免抢走 TikTok 的 keyWindow
+
+    SNOverlayView *root = [[SNOverlayView alloc] initWithFrame:win.bounds];
+    root.backgroundColor = [UIColor clearColor];
+    [self buildOverlayUIInRoot:root];
+
+    UIViewController *vc = [[UIViewController alloc] init];
+    vc.view = root;
+    win.rootViewController = vc;   // 让响应链完整，按钮点击稳定（系统自动挂载 root）
+
+    self.overlayContainer = root;
+    self.overlayWindow = win;
     [self layoutOverlayUI];
-    if (root.superview != win) {
-        [win addSubview:root];   // 主窗口换了就重新挂上去
+}
+
+// 统一用总秒数向下拆分，避免出现「1分59秒」这种 59.9 秒却显示 119 秒的错误
+- (NSString *)formatRemain:(NSTimeInterval)remain {
+    if (remain < 0) remain = 0;
+    long totalSec = (long)floor(remain);
+    long h = totalSec / 3600;
+    long m = (totalSec % 3600) / 60;
+    long s = totalSec % 60;
+    if (h > 0) {
+        return [NSString stringWithFormat:@"%ld小时%02ld分%02ld秒", h, m, s];
     }
+    return [NSString stringWithFormat:@"%02ld:%02ld", m, s];
 }
 
 - (NSString *)stateLine {
-    if (self.fused) return @"已因违规停止，不再自动开播";
-    NSTimeInterval remain = [self.nextFireDate timeIntervalSinceDate:[NSDate date]];
-    if (remain < 0) remain = 0;
-    long totalMin = (long)ceil(remain / 60.0);
-    long h = totalMin / 60;
-    long m = totalMin % 60;
-    NSString *act = self.nextIsClose ? @"下播" : @"重开";
-    if (h > 0) {
-        return [NSString stringWithFormat:@"%@倒计时 %ld小时%02ld分", act, h, m];
-    }
-    return [NSString stringWithFormat:@"%@倒计时 %ld分%02ld秒", act, m,
-            (long)fmod(remain, 60.0)];
+    if (self.fused) return @"已因违规停止\n不再自动开播";
+    NSDate *now = [NSDate date];
+    // 下播、重开两个时刻都从本轮 T0 算起，同时显示，方便你核对
+    NSTimeInterval closeRemain = [[self.cycleStart dateByAddingTimeInterval:[self closeMin] * 60.0] timeIntervalSinceDate:now];
+    NSTimeInterval reopenRemain = [[self.cycleStart dateByAddingTimeInterval:[self reopenMin] * 60.0] timeIntervalSinceDate:now];
+    NSString *line1 = closeRemain > 0
+        ? [NSString stringWithFormat:@"下播倒计时 %@", [self formatRemain:closeRemain]]
+        : @"已下播，等待重开";
+    NSString *line2 = reopenRemain > 0
+        ? [NSString stringWithFormat:@"重开倒计时 %@", [self formatRemain:reopenRemain]]
+        : @"即将重开";
+    return [NSString stringWithFormat:@"%@\n%@", line1, line2];
 }
 
 - (void)refreshPanelInfo {
@@ -831,10 +860,7 @@ static void SNWriteLog(NSString *line) {
 #pragma mark - 进程内点击
 
 - (void)tapAtPoint:(CGPoint)point {
-    UIWindow *win = nil;
-    for (UIWindow *w in UIApplication.sharedApplication.windows) {
-        if (w.isKeyWindow && !w.hidden) { win = w; break; }
-    }
+    UIWindow *win = [self baseWindow];   // 明确排除悬浮窗口，避免误点到浮层
     if (!win) return;
     UIView *hit = [win hitTest:point withEvent:nil];
     if (!hit) {
