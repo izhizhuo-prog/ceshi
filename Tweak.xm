@@ -33,8 +33,8 @@ static CGPoint const kSNPointPlus     = {0.50, 0.945};  // 主页底部中间 +
 static CGPoint const kSNPointDot      = {0.085, 0.25};  // 商品集 A 左边红色圆点
 static CGPoint const kSNPointBack     = {0.05, 0.085};  // 左上角 ＜
 static CGPoint const kSNPointOutside  = {0.50, 0.25};   // 白色商品框外的空白背景
-// 关播确认弹窗「จบ LIVE หรือไม่」的「จบตอนนี้(现在结束)」按钮，按真机图2 屏幕边界实测
-static CGPoint const kSNPointEndNow   = {0.70, 0.50};
+// 关播确认弹窗右下「立即结束 / จบตอนนี้」按钮的兜底坐标（仅 OCR 完全认不出时用）
+static CGPoint const kSNPointEndNow   = {0.70, 0.59};
 
 // 违规关键词（出现即熔断）—— 中/英/泰三语
 static NSArray<NSString *> *SNViolationWords(void) {
@@ -533,7 +533,9 @@ static void SNWriteLog(NSString *line) {
 - (NSArray<NSDictionary *> *)closeChain {
     // 关播：电源 → 确认结束 → 关总结页 → 回主页点+
     // 所有文字条件都用「中/英/泰」三语，无论 TikTok 显示哪种语言都能认
-    NSArray *endNow = SNWords(@[@"จบตอนนี้"], @[@"结束直播", @"现在结束", @"立即结束", @"结束"], @[@"End now", @"End LIVE"]);
+    // 只放「按钮专属词」，绝不能放「结束直播/结束」这种会出现在弹窗标题里的词，
+    // 否则会点到「结束直播？分享你的直播…」这行标题上，而不是「立即结束」按钮。
+    NSArray *endNow = SNWords(@[@"จบตอนนี้"], @[@"立即结束", @"现在结束", @"马上结束"], @[@"End now"]);
     NSArray *endDlg = SNWords(@[@"จบ LIVE หรือไม่"], @[@"结束直播", @"确定要结束"], @[@"End LIVE"]);
     NSArray *summary = SNWords(@[@"เยี่ยมมาก"], @[@"直播总结", @"太棒了", @"完成", @"数据"], @[@"LIVE summary", @"Great", @"Summary"]);
     return @[
@@ -663,6 +665,10 @@ static void SNWriteLog(NSString *line) {
        point:(CGPoint *)outPoint {
     NSArray<NSString *> *kws = [keyword isKindOfClass:[NSArray class]]
         ? keyword : @[keyword];
+    // 命中多条时优先选「文字最短」的框：按钮一般 2~4 字，弹窗标题是一长句，
+    // 这样就算标题里恰好含有相同词，也不会错点到标题上。
+    NSDictionary *best = nil;
+    NSUInteger bestLen = NSUIntegerMax;
     for (NSDictionary *item in items) {
         NSString *t = item[@"text"];
         BOOL matched = NO;
@@ -671,16 +677,18 @@ static void SNWriteLog(NSString *line) {
         }
         if (!matched) continue;
         CGRect norm = [item[@"box"] CGRectValue];
-        CGFloat x = norm.origin.x * size.width;
-        CGFloat y = (1.0f - norm.origin.y - norm.size.height) * size.height;
-        CGFloat w = norm.size.width * size.width;
-        CGFloat h = norm.size.height * size.height;
-        CGFloat cy = y + h * 0.5;
+        CGFloat cy = (1.0f - norm.origin.y - norm.size.height * 0.5) * size.height;
         if (minY > 0 && cy / size.height < minY) continue;
-        *outPoint = CGPointMake(x + w * tapX, cy);
-        return YES;
+        if (t.length < bestLen) { bestLen = t.length; best = item; }
     }
-    return NO;
+    if (!best) return NO;
+    CGRect norm = [best[@"box"] CGRectValue];
+    CGFloat x = norm.origin.x * size.width;
+    CGFloat y = (1.0f - norm.origin.y - norm.size.height) * size.height;
+    CGFloat w = norm.size.width * size.width;
+    CGFloat h = norm.size.height * size.height;
+    *outPoint = CGPointMake(x + w * tapX, y + h * 0.5);
+    return YES;
 }
 
 - (BOOL)canTap {
