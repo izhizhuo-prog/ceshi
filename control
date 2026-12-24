@@ -1,0 +1,9 @@
+Package: com.yourname.simnoteautomation
+Name: simNote Automation
+Version: 0.0.1
+Architecture: iphoneos-arm
+Description: 进程内 OCR 识别文字并模拟点击的练手 Tweak，用于 TrollFools 注入 simNote
+Maintainer: yourname
+Author: yourname
+Section: Tweaks
+Depends: firmware (>= 13.0)

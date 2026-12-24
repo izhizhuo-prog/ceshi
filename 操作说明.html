@@ -1,0 +1,102 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>simNote 自动化 · 照着点就行</title>
+<style>
+  * { box-sizing: border-box; margin: 0; padding: 0; }
+  body { font-family: -apple-system, "PingFang SC", "Microsoft YaHei", sans-serif;
+         background: #f5f6f8; color: #1f2329; line-height: 1.7; padding: 28px 16px 60px; }
+  .wrap { max-width: 720px; margin: 0 auto; }
+  .hero { background: #fff; border: 1px solid #e5e7eb; border-radius: 16px; padding: 26px 28px; margin-bottom: 18px; }
+  .hero h1 { font-size: 22px; font-weight: 600; margin-bottom: 6px; }
+  .hero p { font-size: 14px; color: #6b7280; }
+  .tag { display: inline-block; background: #eef2ff; color: #4338ca; font-size: 12px;
+         padding: 3px 10px; border-radius: 20px; margin-bottom: 12px; font-weight: 500; }
+  .step { background: #fff; border: 1px solid #e5e7eb; border-radius: 14px; padding: 20px 24px; margin-bottom: 14px; }
+  .step-head { display: flex; align-items: center; gap: 12px; margin-bottom: 10px; }
+  .num { width: 30px; height: 30px; border-radius: 50%; background: #2563eb; color: #fff;
+         display: flex; align-items: center; justify-content: center; font-size: 15px; font-weight: 600; flex: none; }
+  .step h2 { font-size: 16px; font-weight: 600; }
+  .step p { font-size: 14px; color: #374151; margin: 6px 0; }
+  .code { background: #f3f4f6; border: 1px solid #e5e7eb; border-radius: 8px;
+          padding: 10px 14px; font-family: "SF Mono", Consolas, monospace; font-size: 13px;
+          color: #111827; margin: 10px 0; word-break: break-all; }
+  .note { background: #fffbeb; border: 1px solid #fde68a; border-radius: 10px;
+          padding: 12px 16px; font-size: 13px; color: #92400e; margin-top: 10px; }
+  .warn { background: #fef2f2; border: 1px solid #fecaca; border-radius: 10px;
+          padding: 12px 16px; font-size: 13px; color: #991b1b; margin-top: 10px; }
+  .ok { background: #ecfdf5; border: 1px solid #a7f3d0; border-radius: 10px;
+        padding: 12px 16px; font-size: 13px; color: #065f46; margin-top: 10px; }
+  ul { margin: 8px 0 8px 20px; font-size: 14px; color: #374151; }
+  li { margin: 4px 0; }
+  b { color: #111827; }
+</style>
+</head>
+<body>
+<div class="wrap">
+
+  <div class="hero">
+    <span class="tag">第一步 · 先在 simNote 上练手</span>
+    <h1>识别文字再点击 · 傻瓜操作说明</h1>
+    <p>不用装 Ubuntu、不用有 Mac。用网上免费的云端 Mac 帮你编译出手机能用的文件，你照着点就行。</p>
+  </div>
+
+  <div class="step">
+    <div class="step-head"><div class="num">1</div><h2>注册一个 GitHub 账号（免费）</h2></div>
+    <p>打开 <b>github.com</b> → 右上角 <b>Sign up</b> → 用邮箱注册，验证一下邮箱就好。</p>
+    <div class="note">GitHub 是放代码的地方，这里只用它自带的免费 Mac 帮我们编译文件，不收费。</div>
+  </div>
+
+  <div class="step">
+    <div class="step-head"><div class="num">2</div><h2>新建一个仓库，把整个文件夹传上去</h2></div>
+    <ul>
+      <li>点右上角 <b>+</b> → <b>New repository</b></li>
+      <li>名字随便填，比如 <b>sn-auto</b>，选 <b>Public</b>，点 <b>Create repository</b></li>
+      <li>把发给你的 <b>simnote-automation-tweak.zip</b> 右键解压，打开里面的 <b>simnote-automation-tweak</b> 文件夹</li>
+      <li>先在资源管理器点 <b>查看 → 显示 → 隐藏的项目</b>（这步必须先做，否则看不到 .github）</li>
+      <li>在仓库页点 <b>uploading an existing file</b>，回到文件夹按 <b>Ctrl+A 全选</b>，把<b>选中的全部内容</b>一起拖进网页上传区（必须包含 <b>.github</b> 文件夹）</li>
+      <li>点 <b>Commit changes</b> 上传</li>
+    </ul>
+    <div class="warn">一定要把隐藏的 <b>.github</b> 文件夹一起传上去，少了它云端就不会自动编译。</div>
+  </div>
+
+  <div class="step">
+    <div class="step-head"><div class="num">3</div><h2>等 2 分钟，下载编好的文件</h2></div>
+    <ul>
+      <li>在仓库页点顶部 <b>Actions</b> 标签</li>
+      <li>等左边那条任务变绿打勾（约 2～5 分钟）</li>
+      <li>点进任务，拉到最下面 <b>Artifacts</b> → 点 <b>simnote_automation_dylib</b> 下载，解压得到 <b>simnote_automation.dylib</b></li>
+    </ul>
+    <div class="ok">这就是要注入手机的文件，不用你自己装任何编译软件。</div>
+  </div>
+
+  <div class="step">
+    <div class="step-head"><div class="num">4</div><h2>把 .dylib 传到手机，用 TrollFools 注入 simNote</h2></div>
+    <ul>
+      <li>用 <b>AirDrop</b> 或数据线（爱思助手 / 3uTools）把 <b>simnote_automation.dylib</b> 传到手机</li>
+      <li>打开手机上的 <b>TrollFools</b>（紫色 V 图标）→ 选 <b>simNote</b> → 点注入 → 选这个文件 → 完成后重启 simNote</li>
+    </ul>
+  </div>
+
+  <div class="step">
+    <div class="step-head"><div class="num">5</div><h2>打开 simNote，截个图发给我</h2></div>
+    <p>打开 simNote 随便点几下，等 2～3 秒。屏幕顶部会出现一个黑色小条，显示程序<b>识别到的文字</b>。</p>
+    <p>直接<b>手机截屏</b>，把这张图发给我就行，不用连电脑导日志。我根据识别到的字，把「看到什么字 → 点哪里」配好，再给你能自动点击的最终版。</p>
+    <div class="ok">现在这版<b>只识别、不乱点</b>，绝对安全。等拿到截图我再开启点击，不会误操作。</div>
+  </div>
+
+  <div class="step">
+    <div class="step-head"><div class="num">!</div><h2>关于最后要用在 TikTok 上</h2></div>
+    <ul>
+      <li>这一步练的是「注入 + 认字」这套本事，simNote 里注入的 dylib <b>只能操作 simNote 自己</b>，看不到 TikTok；</li>
+      <li>要跨到 TikTok 做全屏识别点击是另一套方案（需要越狱守护进程）；</li>
+      <li>自动上下播违反 TikTok 规则，<b>有封号风险</b>。</li>
+    </ul>
+    <div class="warn">先把 simNote 这步跑通，确认整套能用，再决定怎么往 TikTok 走最稳。</div>
+  </div>
+
+</div>
+</body>
+</html>
