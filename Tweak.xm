@@ -115,6 +115,7 @@ static void SNWriteLog(NSString *line) {
 @property (nonatomic, strong) UITextField *reopenField;   // 重开分钟输入
 @property (nonatomic, strong) UIButton *saveBtn;          // 保存并开始
 @property (nonatomic, strong) UIButton *reenableBtn;      // 熔断后重新启用
+@property (nonatomic, strong) UIButton *testBtn;          // 手动「立即测识别」
 + (instancetype)shared;
 - (void)scheduleScan;
 @end
@@ -326,12 +327,23 @@ static void SNWriteLog(NSString *line) {
     [panel addSubview:step];
     self.stepLabel = step;
 
-    // 诊断信息：最近一次 OCR 文字 + 最近一次点击（2 行小字），方便真机定位
+    // 「立即测识别」按钮：点一下当场抓当前屏幕认一次中文，3 秒看结果，不用等定时/真下播
+    UIButton *test = [UIButton buttonWithType:UIButtonTypeCustom];
+    test.backgroundColor = [UIColor colorWithRed:0.86 green:0.91 blue:0.99 alpha:1];
+    test.layer.cornerRadius = 10;
+    [test setTitle:@"立即测识别（点一下看认出什么字）" forState:UIControlStateNormal];
+    [test setTitleColor:[UIColor colorWithRed:0.16 green:0.36 blue:0.72 alpha:1] forState:UIControlStateNormal];
+    test.titleLabel.font = [UIFont boldSystemFontOfSize:12];
+    [test addTarget:self action:@selector(testRecognizeNow) forControlEvents:UIControlEventTouchUpInside];
+    [panel addSubview:test];
+    self.testBtn = test;
+
+    // 诊断信息：引擎 + 最近一次 OCR 文字 + 最近一次点击，方便真机定位
     UILabel *diag = [[UILabel alloc] init];
-    diag.font = [UIFont systemFontOfSize:9];
-    diag.numberOfLines = 3;
-    diag.textColor = [UIColor colorWithRed:0.45 green:0.48 blue:0.54 alpha:1];
-    diag.backgroundColor = [UIColor colorWithRed:0.97 green:0.97 blue:0.98 alpha:1];
+    diag.font = [UIFont systemFontOfSize:10];
+    diag.numberOfLines = 4;
+    diag.textColor = [UIColor colorWithRed:0.35 green:0.38 blue:0.44 alpha:1];
+    diag.backgroundColor = [UIColor colorWithRed:0.96 green:0.97 blue:0.99 alpha:1];
     diag.layer.cornerRadius = 6;
     diag.textAlignment = NSTextAlignmentLeft;
     diag.lineBreakMode = NSLineBreakByTruncatingTail;
@@ -348,10 +360,10 @@ static void SNWriteLog(NSString *line) {
     // 小圆图标：右侧靠上
     self.iconBtn.frame = CGRectMake(w - 50, h * 0.22, 36, 36);
 
-    // 面板：居中，宽 w-40，高 400
+    // 面板：居中，宽 w-40，高 470（增高容纳「立即测识别」按钮与诊断区）
     CGFloat pw = w - 40;
-    CGFloat ph = 400;
-    self.panel.frame = CGRectMake(20, (h - ph) * 0.40, pw, ph);
+    CGFloat ph = 470;
+    self.panel.frame = CGRectMake(20, (h - ph) * 0.38, pw, ph);
 
     [self.panel viewWithTag:100].frame = CGRectMake(18, 16, 160, 24);       // 标题
     [self.panel viewWithTag:101].frame = CGRectMake(pw - 48, 12, 32, 32);   // X
@@ -367,10 +379,11 @@ static void SNWriteLog(NSString *line) {
     [card viewWithTag:106].frame = CGRectMake(fx, 62, fieldW, 34);    // 重开输入框
     [card viewWithTag:107].frame = CGRectMake(10, 110, pw - 52, 22);  // 提示
 
-    self.saveBtn.frame = CGRectMake(16, 260, pw - 32, 46);
-    self.reenableBtn.frame = CGRectMake(16, 260, pw - 32, 46);
-    self.stepLabel.frame = CGRectMake(16, 310, pw - 32, 22);
-    self.diagLabel.frame = CGRectMake(16, 336, pw - 32, 52);
+    self.saveBtn.frame = CGRectMake(16, 256, pw - 32, 44);
+    self.reenableBtn.frame = CGRectMake(16, 256, pw - 32, 44);
+    self.testBtn.frame = CGRectMake(16, 308, pw - 32, 34);
+    self.stepLabel.frame = CGRectMake(16, 348, pw - 32, 20);
+    self.diagLabel.frame = CGRectMake(16, 372, pw - 32, 86);
 }
 
 - (void)ensureOverlay {
@@ -455,10 +468,10 @@ static void SNWriteLog(NSString *line) {
         self.stepLabel.hidden = YES;
     }
     // 诊断行：把「最近识别」和「最近点击」显示出来，真机截图即可定位问题
-    NSString *ocr = self.lastOcrText.length > 70
-        ? [self.lastOcrText substringToIndex:70] : (self.lastOcrText ?: @"(尚未识别)");
+    NSString *ocr = self.lastOcrText.length > 140
+        ? [self.lastOcrText substringToIndex:140] : (self.lastOcrText ?: @"(尚未识别)");
     NSString *tap = self.lastTapInfo ?: @"(尚未点击)";
-    self.diagLabel.text = [NSString stringWithFormat:@"引擎:中+英(无泰文)\n识别:%@\n点击:%@", ocr, tap];
+    self.diagLabel.text = [NSString stringWithFormat:@"引擎:中文优先\n识别:%@\n点击:%@", ocr, tap];
     self.diagLabel.hidden = NO;
 }
 
@@ -490,6 +503,34 @@ static void SNWriteLog(NSString *line) {
     self.panel.hidden = YES;
     self.iconBtn.hidden = NO;
     [self dismissKeyboard];
+}
+
+// 用户点「立即测识别」：当场抓当前屏幕 OCR 一次，把认出的中文写进诊断行
+- (void)testRecognizeNow {
+    [self dismissKeyboard];
+    // 面板保持打开，captureScreenOnMain 抓屏时会自动隐藏浮层，抓的是面板背后的真实界面；
+    // 识别完直接刷新诊断行，用户当场就能看到认出的中文，不用反复点小图标。
+    self.lastOcrText = @"(正在识别当前屏幕…)";
+    [self refreshPanelInfo];
+    UIImage *img = [self captureScreenOnMain];
+    if (!img) {
+        self.lastOcrText = @"(抓屏失败)";
+        [self refreshPanelInfo];
+        return;
+    }
+    __weak typeof(self) weakSelf = self;
+    dispatch_async(dispatch_get_global_queue(DISPATCH_QUEUE_PRIORITY_DEFAULT, 0), ^{
+        [weakSelf ocrImage:img centerOnly:NO completion:^(NSArray<NSDictionary *> *items) {
+            dispatch_async(dispatch_get_main_queue(), ^{
+                NSMutableArray *texts = [NSMutableArray array];
+                for (NSDictionary *i in items) [texts addObject:i[@"text"]];
+                NSString *joined = texts.count ? [texts componentsJoinedByString:@" | "] : @"(没认出任何文字)";
+                weakSelf.lastOcrText = joined;
+                SNWriteLog([@"【手动测识别】" stringByAppendingString:joined]);
+                [weakSelf refreshPanelInfo];
+            });
+        }];
+    });
 }
 
 - (void)saveSettings {
@@ -596,18 +637,26 @@ static void SNWriteLog(NSString *line) {
     if (!window) return nil;
     BOOL iconWas = self.iconBtn.hidden;
     BOOL panelWas = self.panel.hidden;
-    self.iconBtn.hidden = YES;   // 抓屏时隐藏小图标/面板，避免自识别乱码
+    CGFloat iconAlpha = self.iconBtn.alpha;
+    CGFloat panelAlpha = self.panel.alpha;
+    // 抓屏时彻底隐藏小图标/面板，避免把自己的「1 / 1.5 / 4/11」抓进去自识别。
+    // 关键：afterScreenUpdates:YES 才会强制提交 hidden/alpha 变化；
+    // 之前用 NO 导致隐藏没生效，面板文字混进 OCR 变成乱码。
+    self.iconBtn.hidden = YES;
     self.panel.hidden = YES;
-    // scale=2 折中：比 3x 省、比 1x 清晰，保证泰文短词识别率；坐标仍按 point 归一化，不受影响
+    self.iconBtn.alpha = 0;
+    self.panel.alpha = 0;
     UIGraphicsImageRendererFormat *fmt = [UIGraphicsImageRendererFormat defaultFormat];
     fmt.opaque = NO;
     fmt.scale = 2.0;
     UIGraphicsImageRenderer *renderer = [[UIGraphicsImageRenderer alloc] initWithBounds:window.bounds format:fmt];
     UIImage *img = [renderer imageWithActions:^(UIGraphicsImageRendererContext * _Nonnull ctx) {
-        [window drawViewHierarchyInRect:window.bounds afterScreenUpdates:NO];
+        [window drawViewHierarchyInRect:window.bounds afterScreenUpdates:YES];
     }];
     self.iconBtn.hidden = iconWas;
     self.panel.hidden = panelWas;
+    self.iconBtn.alpha = iconAlpha;
+    self.panel.alpha = panelAlpha;
     return img;
 }
 
@@ -628,14 +677,13 @@ static void SNWriteLog(NSString *line) {
             completion(items);
         }];
     req.recognitionLevel = VNRequestTextRecognitionLevelAccurate;
-    // 关键修复：Apple Vision 的 VNRecognizeTextRequest 至今**不支持泰文 th-TH**。
-    // 之前写 @[@"th-TH",@"en-US",@"zh-Hans"] 会让整个请求直接报错、results 为空，
-    // 连英文 LIVE / OK 都认不出，这才是「怎么都识别不了」的真凶。
-    // 且 Apple 规定：中文只能与英文搭配，不能和任何其他语言混用。
-    // 所以固定用合法组合 en-US + zh-Hans（面板诊断行显示「引擎:中+英(无泰文)」）。
-    // 注意：这里刻意不用 @available / supportedRecognitionLanguagesAndReturnError:，
+    // 真机诊断图实证：en-US 排第一 → 用英文模型认中文 → 全变 EIE/IRRU/SEH 乱码。
+    // Apple 规定：中文只能与英文搭配，且 Accurate 模式下**第一种语言决定识别模型**。
+    // 所以 zh-Hans 必须排第一，用中文模型认中文，英文 LIVE/TikTok Shop 依然能认。
+    // 另外：Vision 不支持泰文 th-TH，混进去会让整个请求报错 results 为空，绝不能加。
+    // 注意：刻意不用 @available / supportedRecognitionLanguagesAndReturnError:，
     // 因为云端 Linux 交叉工具链不链接 ___isOSVersionAtLeast，会报 undefined symbol。
-    req.recognitionLanguages = @[@"en-US", @"zh-Hans"];
+    req.recognitionLanguages = @[@"zh-Hans", @"en-US"];
     req.usesLanguageCorrection = YES;
     // 违规检测只看中间弹窗区（归一化，原点左下）；执行链时全屏识别按钮
     if (centerOnly) {
