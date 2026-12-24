@@ -108,7 +108,7 @@ static void SNWriteLog(NSString *line) {
 @property (nonatomic, strong) NSDate  *lastViolationTime;
 @property (nonatomic, strong) NSDate  *lastViolationScan; // 上次违规检测时刻（15 分钟一次）
 @property (nonatomic, assign) BOOL     scanning;         // 防重入：上一轮 OCR 没完不启动下一轮
-@property (nonatomic, strong) UIView   *overlayContainer; // 挂到 TikTok 主窗口上的穿透容器
+@property (nonatomic, strong) SNOverlayView *overlayContainer; // 挂到 TikTok 主窗口上的穿透容器
 @property (nonatomic, strong) UIButton *iconBtn;          // 收起态小圆图标
 @property (nonatomic, strong) UIView   *panel;            // 展开态精致面板
 @property (nonatomic, strong) UILabel  *statusLabel;      // 面板里的倒计时/状态
