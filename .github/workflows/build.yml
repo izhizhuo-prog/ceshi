@@ -2,30 +2,42 @@ name: build
 on: [push, workflow_dispatch]
 jobs:
   build:
-    runs-on: macos-13
+    runs-on: ubuntu-22.04
     steps:
       - uses: actions/checkout@v4
-      - name: Install ldid
-        run: brew install ldid
-      - name: Install Theos
+      - name: Install deps
         run: |
-          git clone --depth 1 https://github.com/theos/theos.git $HOME/theos
+          sudo apt-get update
+          sudo apt-get install -y git curl make perl python3 rsync fakeroot dpkg-deb tar xz-utils file zlib1g-dev
+      - name: Setup Theos
+        run: |
+          git clone --depth 1 --recurse-submodules --shallow-submodules https://github.com/theos/theos.git $HOME/theos
           echo "THEOS=$HOME/theos" >> $GITHUB_ENV
-      - name: Link iOS SDK
+      - name: Install toolchain, SDK, ldid
         run: |
-          SDK=$(xcrun --sdk iphoneos --show-sdk-path)
-          mkdir -p $HOME/theos/sdks
-          ln -s "$SDK" "$HOME/theos/sdks/$(basename "$SDK")"
+          export THEOS=$HOME/theos
+          mkdir -p $THEOS/toolchain $THEOS/sdks
+          curl -fL "https://github.com/L1ghtmann/llvm-project/releases/download/test-210562a/iOSToolchain-x86_64.tar.xz" -o /tmp/tc.tar.xz
+          tar -xJf /tmp/tc.tar.xz -C $THEOS/toolchain
+          curl -fL "https://github.com/theos/sdks/releases/download/master-146e41f/iPhoneOS16.5.sdk.tar.xz" -o /tmp/sdk.tar.xz
+          tar -xJf /tmp/sdk.tar.xz -C $THEOS/sdks
+          curl -fL "https://github.com/ProcursusTeam/ldid/releases/download/v2.1.5-procursus7/ldid_linux_x86_64" -o $THEOS/bin/ldid
+          chmod +x $THEOS/bin/ldid
+          ls -la $THEOS/toolchain/linux/iphone/bin/
+          ls -la $THEOS/sdks/
       - name: Build
         run: |
           export THEOS=$HOME/theos
-          export PATH="$THEOS/bin:$PATH"
+          TC="$THEOS/toolchain/linux/iphone/bin"
+          export PATH="$TC:$THEOS/bin:$PATH"
           make clean || true
-          make
+          make TARGET=iphone:clang:16.5:13.0 ARCHS=arm64 TARGET_CC="$TC/clang" TARGET_CXX="$TC/clang++" TARGET_LD="$TC/clang++" TARGET_CODESIGN="$THEOS/bin/ldid"
       - name: Collect
         run: |
           mkdir -p output
+          find .theos -type f | head -50
           find .theos -name "simnote_automation.dylib" -exec cp {} output/ \;
+          ls -la output
       - uses: actions/upload-artifact@v4
         with:
           name: simnote_automation_dylib
