@@ -630,21 +630,11 @@ static void SNWriteLog(NSString *line) {
     // 之前写 @[@"th-TH",@"en-US",@"zh-Hans"] 会让整个请求直接报错、results 为空，
     // 连英文 LIVE / OK 都认不出，这才是「怎么都识别不了」的真凶。
     // 且 Apple 规定：中文只能与英文搭配，不能和任何其他语言混用。
-    // 所以固定用合法组合 en-US + zh-Hans，并把本机真实支持的语言打到诊断行。
+    // 所以固定用合法组合 en-US + zh-Hans（面板诊断行显示「引擎:中+英(无泰文)」）。
+    // 注意：这里刻意不用 @available / supportedRecognitionLanguagesAndReturnError:，
+    // 因为云端 Linux 交叉工具链不链接 ___isOSVersionAtLeast，会报 undefined symbol。
     req.recognitionLanguages = @[@"en-US", @"zh-Hans"];
     req.usesLanguageCorrection = YES;
-    // 记录本机 Vision 实际支持的语言（只打印一次），方便真机一眼确认是否支持泰文
-    static dispatch_once_t onceLang;
-    dispatch_once(&onceLang, ^{
-        if (@available(iOS 15.0, *)) {
-            NSError *supErr = nil;
-            NSArray<NSString *> *sup = [req supportedRecognitionLanguagesAndReturnError:&supErr];
-            SNWriteLog([NSString stringWithFormat:@"本机 Vision 支持语言: %@",
-                        sup ? [sup componentsJoinedByString:@","] : @"(查询失败)"]);
-        } else {
-            SNWriteLog(@"本机 Vision 支持语言: en-US + zh-Hans (iOS 13/14)");
-        }
-    });
     // 违规检测只看中间弹窗区（归一化，原点左下）；执行链时全屏识别按钮
     if (centerOnly) {
         req.regionOfInterest = CGRectMake(0.08, 0.22, 0.84, 0.56);
