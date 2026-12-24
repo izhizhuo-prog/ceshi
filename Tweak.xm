@@ -2,26 +2,36 @@
 #import <Vision/Vision.h>
 
 // ============================================================
-//  simNote 自动化 —— 傻瓜练手版
-//  做什么：每隔 2 秒截一次 simNote 画面 -> 识别上面所有文字 -> 写进日志文件
-//  默认只记录、不点击（安全）。等拿到日志确定关键词后，再开启自动点击。
+//  TikTok 自动上下播 —— 识别文字再点击（泰文版）
+//  逻辑：每 2 秒截屏 -> Vision OCR(泰+英+中) -> 命中关键词 ->
+//        按识别到的文字位置模拟点击
+//  当前规则：识别到「เริ่ม LIVE / LIVE 大按钮」自动点它开播
+//  下播规则：等拿到直播中界面截图后再补
 // ============================================================
 
-static BOOL  kSNEnabled      = YES;   // 总开关
-static NSTimeInterval kSNScanInterval = 2.0;  // 扫描间隔（秒）
-static NSTimeInterval kSNActionCooldown = 3.0; // 点击冷却（秒）
+static BOOL kSNEnabled = YES;
+static NSTimeInterval kSNScanInterval   = 2.0;
+static NSTimeInterval kSNActionCooldown = 8.0;   // 点一次后冷却，防重复点
 
-// 点击规则：keyword = 要识别的文字；action = @"tap"（点击）或 @"log"（只记录）
-// 一开始全部是 log，不会乱点。确认关键词后把 action 改成 tap 即可。
+// 规则表
+// keyword : 要识别的文字
+// action  : @"tap" 点击 / @"log" 只记录
+// minY,maxY : 命中框中心 Y 占屏高的比例范围（0=顶, 1=底），可省略
+// minW     : 命中框最小宽度占屏宽比例（用来锁定"大按钮"），可省略
 static NSArray<NSDictionary *> *SNRules(void) {
     return @[
-        @{ @"keyword": @"保存", @"action": @"log" },
-        @{ @"keyword": @"完成", @"action": @"log" },
-        @{ @"keyword": @"确定", @"action": @"log" }
+        // 开播红色大按钮「เริ่ม LIVE」：位于屏幕下半部、宽按钮
+        @{ @"keyword": @"เริ่ม LIVE", @"action": @"tap",
+           @"minY": @0.50, @"maxY": @0.92, @"minW": @0.20 },
+        @{ @"keyword": @"เริ่มไลฟ์",  @"action": @"tap",
+           @"minY": @0.50, @"maxY": @0.92, @"minW": @0.20 },
+        // 兜底：只认出 LIVE 时，用"下半部大按钮"条件锁定开播键
+        @{ @"keyword": @"LIVE", @"action": @"tap",
+           @"minY": @0.55, @"maxY": @0.90, @"minW": @0.25 }
     ];
 }
 
-#pragma mark - 日志（写到 App 自己的 Documents，可在"文件"或电脑助手里导出）
+#pragma mark - 日志 + 屏幕浮层
 
 static void SNWriteLog(NSString *line) {
     NSString *ts = [NSDateFormatter localizedStringFromDate:[NSDate date]
@@ -44,7 +54,6 @@ static void SNWriteLog(NSString *line) {
     NSLog(@"[SN] %@", line);
 }
 
-// 屏幕浮层：把识别到的文字直接显示在顶部，截屏即可发回，无需连电脑导日志
 static UIWindow *kSNOverlayWindow = nil;
 static UILabel  *kSNOverlayLabel  = nil;
 
@@ -53,14 +62,12 @@ static void SNShowOnScreen(NSString *text) {
         if (!kSNOverlayWindow) {
             UIWindow *win = [[UIWindow alloc] initWithFrame:UIScreen.mainScreen.bounds];
             win.windowLevel = UIWindowLevelStatusBar + 100.0;
-            win.userInteractionEnabled = NO;   // 不拦截任何点击
+            win.userInteractionEnabled = NO;
             win.backgroundColor = [UIColor clearColor];
-
             UIView *bg = [[UIView alloc] initWithFrame:CGRectMake(10, 44,
                                 win.bounds.size.width - 20, 110)];
             bg.backgroundColor = [[UIColor blackColor] colorWithAlphaComponent:0.72];
             bg.layer.cornerRadius = 8;
-
             UILabel *lab = [[UILabel alloc] initWithFrame:CGRectInset(bg.bounds, 10, 8)];
             lab.textColor = [UIColor whiteColor];
             lab.font = [UIFont systemFontOfSize:13];
@@ -68,10 +75,9 @@ static void SNShowOnScreen(NSString *text) {
             lab.lineBreakMode = NSLineBreakByWordWrapping;
             [bg addSubview:lab];
             [win addSubview:bg];
-
             kSNOverlayLabel = lab;
             kSNOverlayWindow = win;
-            win.hidden = NO;   // 只显示，不抢 keyWindow，避免截屏抓错窗口
+            win.hidden = NO;
         }
         kSNOverlayLabel.text = [@"[SN 识别] " stringByAppendingString:text];
     });
@@ -82,6 +88,7 @@ static void SNShowOnScreen(NSString *text) {
 @interface SNAutomationEngine : NSObject
 @property (nonatomic, strong) NSTimer *timer;
 @property (nonatomic, strong) NSMutableDictionary<NSString *, NSDate *> *lastFire;
+@property (nonatomic, assign) NSInteger tapCount;
 + (instancetype)shared;
 - (void)scheduleScan;
 @end
@@ -94,6 +101,7 @@ static void SNShowOnScreen(NSString *text) {
     dispatch_once(&once, ^{
         e = [[self alloc] init];
         e.lastFire = [NSMutableDictionary dictionary];
+        e.tapCount = 0;
     });
     return e;
 }
@@ -106,7 +114,7 @@ static void SNShowOnScreen(NSString *text) {
                                                selector:@selector(scanOnce)
                                                userInfo:nil
                                                 repeats:YES];
-    SNWriteLog(@"自动化引擎已启动");
+    SNWriteLog(@"自动化引擎已启动（泰文识别 + 自动点击开播）");
 }
 
 - (UIImage *)captureScreen {
@@ -140,7 +148,8 @@ static void SNShowOnScreen(NSString *text) {
             completion(items);
         }];
     req.recognitionLevel = VNRequestTextRecognitionLevelAccurate;
-    req.recognitionLanguages = @[@"zh-Hans", @"en-US"];
+    // 泰文 + 英文 + 中文（TikTok 泰文界面关键）
+    req.recognitionLanguages = @[@"th-TH", @"en-US", @"zh-Hans"];
     req.usesLanguageCorrection = YES;
     VNImageRequestHandler *handler = [[VNImageRequestHandler alloc] initWithCGImage:cg options:@{}];
     NSError *err = nil;
@@ -158,39 +167,79 @@ static void SNShowOnScreen(NSString *text) {
         for (NSDictionary *item in items) {
             NSString *text = item[@"text"];
             if (![text containsString:keyword]) continue;
+
             CGRect norm = [item[@"box"] CGRectValue];
             CGFloat x = norm.origin.x * size.width;
             CGFloat y = (1.0f - norm.origin.y - norm.size.height) * size.height;
-            CGRect box = CGRectMake(x, y, norm.size.width * size.width, norm.size.height * size.height);
-            SNWriteLog([NSString stringWithFormat:@"命中「%@」->「%@」 坐标 %@",
-                        keyword, text, NSStringFromCGRect(box)]);
+            CGFloat w = norm.size.width * size.width;
+            CGFloat h = norm.size.height * size.height;
+            CGFloat cx = x + w * 0.5;
+            CGFloat cy = y + h * 0.5;
+
+            // 位置/宽度条件过滤（锁定大按钮，避免误点顶部标签）
+            if (rule[@"minY"] && cy / size.height < [rule[@"minY"] floatValue]) continue;
+            if (rule[@"maxY"] && cy / size.height > [rule[@"maxY"] floatValue]) continue;
+            if (rule[@"minW"] && w / size.width  < [rule[@"minW"] floatValue]) continue;
+
+            SNWriteLog([NSString stringWithFormat:@"命中「%@」->「%@」 中心(%.0f,%.0f)",
+                        keyword, text, cx, cy]);
             self.lastFire[keyword] = [NSDate date];
-            if ([action isEqualToString:@"tap"]) [self tapAtText:keyword nearBox:box];
+            if ([action isEqualToString:@"tap"]) {
+                [self tapAtPoint:CGPointMake(cx, cy)];
+            }
             break;
         }
     }
 }
 
-- (void)tapAtText:(NSString *)keyword nearBox:(CGRect)box {
-    UIWindow *win = UIApplication.sharedApplication.windows.firstObject;
-    __block UIControl *target = nil;
-    [self walkView:win.rootViewController.view block:^(UIView *v) {
-        if (target || v.hidden || v.alpha < 0.01) return;
-        if (![v isKindOfClass:UIControl.class]) return;
-        if (!CGRectIntersectsRect(v.frame, CGRectInset(box, -30, -30))) return;
-        target = (UIControl *)v;
-    }];
-    if (target) {
-        SNWriteLog([NSString stringWithFormat:@"点击控件: %@", NSStringFromClass(target.class)]);
-        [target sendActionsForControlEvents:UIControlEventTouchUpInside];
-    } else {
-        SNWriteLog([NSString stringWithFormat:@"「%@」附近没找到按钮，需改用坐标注入", keyword]);
+// 进程内模拟点击：优先 UIControl，其次合成触摸事件
+- (void)tapAtPoint:(CGPoint)point {
+    UIWindow *win = nil;
+    for (UIWindow *w in UIApplication.sharedApplication.windows) {
+        if (w.isKeyWindow && !w.hidden) { win = w; break; }
     }
-}
+    if (!win) return;
+    UIView *hit = [win hitTest:point withEvent:nil];
+    if (!hit) {
+        SNWriteLog(@"点击位置没有可响应视图");
+        return;
+    }
 
-- (void)walkView:(UIView *)v block:(void (^)(UIView *))block {
-    block(v);
-    for (UIView *sub in v.subviews) [self walkView:sub block:block];
+    // 1) 沿响应链找 UIControl，直接触发
+    UIView *v = hit;
+    while (v) {
+        if ([v isKindOfClass:[UIControl class]]) {
+            UIControl *c = (UIControl *)v;
+            SNWriteLog([NSString stringWithFormat:@"点击控件: %@", NSStringFromClass(c.class)]);
+            [c sendActionsForControlEvents:UIControlEventTouchUpInside];
+            self.tapCount++;
+            return;
+        }
+        v = v.superview;
+    }
+
+    // 2) 兜底：合成 UITouch/UIEvent 发给命中视图（支持自定义按钮/手势）
+    @try {
+        UITouch *touch = [[UITouch alloc] init];
+        [touch setValue:win forKey:@"_window"];
+        [touch setValue:hit forKey:@"_view"];
+        [touch setValue:[NSValue valueWithCGPoint:point] forKey:@"_locationInWindow"];
+        [touch setValue:[NSValue valueWithCGPoint:point] forKey:@"_previousLocationInWindow"];
+        [touch setValue:@(UITouchPhaseBegan) forKey:@"_phase"];
+        [touch setValue:@(1) forKey:@"_tapCount"];
+        [touch setValue:[NSDate date] forKey:@"_timestamp"];
+        NSSet *touches = [NSSet setWithObject:touch];
+        UIEvent *event = [[UIEvent alloc] init];
+        [event setValue:touches forKey:@"_allTouches"];
+        [event setValue:@(UIEventTypeTouches) forKey:@"_type"];
+        [hit touchesBegan:touches withEvent:event];
+        [touch setValue:@(UITouchPhaseEnded) forKey:@"_phase"];
+        [hit touchesEnded:touches withEvent:event];
+        SNWriteLog([NSString stringWithFormat:@"合成触摸点击: %@", NSStringFromClass(hit.class)]);
+        self.tapCount++;
+    } @catch (NSException *ex) {
+        SNWriteLog([NSString stringWithFormat:@"合成触摸失败: %@", ex.reason]);
+    }
 }
 
 - (void)scanOnce {
@@ -205,7 +254,7 @@ static void SNShowOnScreen(NSString *text) {
                 if (texts.count) {
                     NSString *joined = [texts componentsJoinedByString:@" | "];
                     SNWriteLog([@"识别: " stringByAppendingString:joined]);
-                    SNShowOnScreen(joined);   // 显示在屏幕上，截屏发回即可
+                    SNShowOnScreen(joined);
                 }
                 [weakSelf matchRulesWithItems:items inSize:img.size];
             });
