@@ -70,28 +70,6 @@ static void SNWriteLog(NSString *line) {
     NSLog(@"[SN] %@", line);
 }
 
-#pragma mark - 穿透容器：只有小图标 / 展开面板能吃点击，其余全穿透给 TikTok
-
-@interface SNOverlayView : UIView
-@property (nonatomic, weak) UIView *iconBtn;     // 收起时的小圆图标
-@property (nonatomic, weak) UIView *panel;       // 展开后的精致面板
-@end
-
-@implementation SNOverlayView
-- (UIView *)hitTest:(CGPoint)point withEvent:(UIEvent *)event {
-    // 面板展开时：面板内所有子控件（输入框/按钮/X）都正常可点
-    if (self.panel && !self.panel.hidden && CGRectContainsPoint(self.panel.frame, point)) {
-        UIView *inner = [self.panel hitTest:[self convertPoint:point toView:self.panel] withEvent:event];
-        return inner ?: self.panel;
-    }
-    // 收起时：只有小图标能点
-    if (self.iconBtn && !self.iconBtn.hidden && CGRectContainsPoint(self.iconBtn.frame, point)) {
-        return self.iconBtn;
-    }
-    return nil;
-}
-@end
-
 #pragma mark - 引擎
 
 @interface SNAutomationEngine : NSObject
@@ -108,9 +86,8 @@ static void SNWriteLog(NSString *line) {
 @property (nonatomic, strong) NSDate  *lastViolationTime;
 @property (nonatomic, strong) NSDate  *lastViolationScan; // 上次违规检测时刻（15 分钟一次）
 @property (nonatomic, assign) BOOL     scanning;         // 防重入：上一轮 OCR 没完不启动下一轮
-@property (nonatomic, strong) UIWindow *overlayWindow;   // 独立悬浮窗口（不抢 keyWindow）
-@property (nonatomic, strong) SNOverlayView *overlayContainer; // 穿透容器
-@property (nonatomic, strong) UIButton *iconBtn;          // 收起态小圆图标
+@property (nonatomic, weak)   UIWindow *hostWindow;       // 挂载浮层的主窗口（弱引用）
+@property (nonatomic, strong) UIButton *iconBtn;          // 收起态小圆图标（尺寸刚好 36x36）
 @property (nonatomic, strong) UIView   *panel;            // 展开态精致面板
 @property (nonatomic, strong) UILabel  *statusLabel;      // 面板里的倒计时/状态
 @property (nonatomic, strong) UILabel  *stepLabel;        // 面板里的执行进度
@@ -161,25 +138,26 @@ static void SNWriteLog(NSString *line) {
 
 #pragma mark - 浮条 UI
 
-// 找 TikTok 主窗口（排除我们自己的悬浮窗口）
+// 找 TikTok 主窗口（优先复用已挂载的，避免临时弹窗导致浮层反复重建）
 - (UIWindow *)baseWindow {
+    if (self.hostWindow && !self.hostWindow.hidden) return self.hostWindow;
     for (UIWindow *w in UIApplication.sharedApplication.windows) {
-        if (w == self.overlayWindow) continue;
         if (w.isKeyWindow && !w.hidden) return w;
     }
     for (UIWindow *w in UIApplication.sharedApplication.windows) {
-        if (w == self.overlayWindow) continue;
         if (!w.hidden) return w;
     }
     return nil;
 }
 
 - (void)dismissKeyboard {
-    [self.overlayContainer endEditing:YES];
+    [self.panel endEditing:YES];
 }
 
-- (void)buildOverlayUIInRoot:(SNOverlayView *)root {
-    // ---- 收起态：右上角小圆图标 ----
+- (void)buildOverlayUIInWindow:(UIWindow *)win {
+    // 只创建「尺寸刚好」的小 view，不覆盖全屏、不做自定义 hitTest，
+    // 其余屏幕区域天然是 TikTok 原生界面，绝不吃触摸
+    // ---- 收起态：右上角小圆图标 36x36 ----
     UIButton *icon = [UIButton buttonWithType:UIButtonTypeCustom];
     icon.backgroundColor = [[UIColor blackColor] colorWithAlphaComponent:0.45];
     icon.layer.cornerRadius = 18;
@@ -189,9 +167,8 @@ static void SNWriteLog(NSString *line) {
     [icon setTitle:@"SN" forState:UIControlStateNormal];
     [icon setTitleColor:[UIColor whiteColor] forState:UIControlStateNormal];
     [icon addTarget:self action:@selector(togglePanel) forControlEvents:UIControlEventTouchUpInside];
-    [root addSubview:icon];
+    [win addSubview:icon];
     self.iconBtn = icon;
-    root.iconBtn = icon;
 
     // ---- 展开态：白色圆角精致面板 ----
     UIView *panel = [[UIView alloc] init];
@@ -202,9 +179,8 @@ static void SNWriteLog(NSString *line) {
     panel.layer.shadowRadius = 16;
     panel.layer.shadowOffset = CGSizeMake(0, 6);
     panel.hidden = YES;
-    [root addSubview:panel];
+    [win addSubview:panel];
     self.panel = panel;
-    root.panel = panel;
 
     // 左上角标题
     UILabel *title = [[UILabel alloc] init];
@@ -332,8 +308,10 @@ static void SNWriteLog(NSString *line) {
 }
 
 - (void)layoutOverlayUI {
-    CGFloat w = self.overlayContainer.bounds.size.width;
-    CGFloat h = self.overlayContainer.bounds.size.height;
+    UIWindow *win = [self baseWindow];
+    if (!win) return;
+    CGFloat w = win.bounds.size.width;
+    CGFloat h = win.bounds.size.height;
 
     // 小圆图标：右侧靠上
     self.iconBtn.frame = CGRectMake(w - 50, h * 0.22, 36, 36);
@@ -363,34 +341,21 @@ static void SNWriteLog(NSString *line) {
 }
 
 - (void)ensureOverlay {
-    if (self.overlayWindow) return;   // 已建好，不重复创建
-
     UIWindow *base = [self baseWindow];
     if (!base) return;
 
-    // 独立悬浮窗口：iOS 悬浮控件标准做法，不挂到 TikTok 主窗口，避免被它的手势/视图层级拦截
-    UIWindow *win = [[UIWindow alloc] initWithFrame:base.bounds];
-    win.windowLevel = UIWindowLevelStatusBar + 100.0;
-    win.backgroundColor = [UIColor clearColor];
-    win.userInteractionEnabled = YES;   // 确保悬浮窗口本身能接收触摸
-    if (@available(iOS 13.0, *)) {
-        if (base.windowScene) {
-            win.windowScene = base.windowScene;   // 关联正确的 scene，触摸分发才可靠
-        }
+    // 挂载到 TikTok 主窗口：只加两个尺寸刚好的小 view，不建独立窗口、不覆盖全屏。
+    // 若主窗口切换（TikTok 重建窗口）或浮层被移除，重新挂载。
+    if (!self.iconBtn || self.iconBtn.superview != base) {
+        [self.iconBtn removeFromSuperview];
+        [self.panel removeFromSuperview];
+        [self buildOverlayUIInWindow:base];
+        self.hostWindow = base;
+        [self layoutOverlayUI];
     }
-    win.hidden = NO;   // 不 makeKeyAndVisible，避免抢走 TikTok 的 keyWindow
-
-    SNOverlayView *root = [[SNOverlayView alloc] initWithFrame:win.bounds];
-    root.backgroundColor = [UIColor clearColor];
-    [self buildOverlayUIInRoot:root];
-
-    UIViewController *vc = [[UIViewController alloc] init];
-    vc.view = root;
-    win.rootViewController = vc;   // 让响应链完整，按钮点击稳定（系统自动挂载 root）
-
-    self.overlayContainer = root;
-    self.overlayWindow = win;
-    [self layoutOverlayUI];
+    // 每次都把小图标和面板提到最前，避免被 TikTok 后续视图盖住
+    [base bringSubviewToFront:self.iconBtn];
+    [base bringSubviewToFront:self.panel];
 }
 
 // 统一用总秒数向下拆分，避免出现「1分59秒」这种 59.9 秒却显示 119 秒的错误
@@ -557,15 +522,20 @@ static void SNWriteLog(NSString *line) {
 - (UIImage *)captureScreenOnMain {
     UIWindow *window = [self baseWindow];
     if (!window) return nil;
-    BOOL wasHidden = self.overlayContainer.hidden;
-    self.overlayContainer.hidden = YES;   // 抓屏时隐藏浮条，避免自识别乱码
+    BOOL iconWas = self.iconBtn.hidden;
+    BOOL panelWas = self.panel.hidden;
+    self.iconBtn.hidden = YES;   // 抓屏时隐藏小图标/面板，避免自识别乱码
+    self.panel.hidden = YES;
+    // scale=1 降采样：老 iPhone 上抓屏和 Vision 识别开销大幅下降，坐标仍按 point 归一化，不受影响
     UIGraphicsImageRendererFormat *fmt = [UIGraphicsImageRendererFormat defaultFormat];
     fmt.opaque = NO;
+    fmt.scale = 1.0;
     UIGraphicsImageRenderer *renderer = [[UIGraphicsImageRenderer alloc] initWithBounds:window.bounds format:fmt];
     UIImage *img = [renderer imageWithActions:^(UIGraphicsImageRendererContext * _Nonnull ctx) {
         [window drawViewHierarchyInRect:window.bounds afterScreenUpdates:NO];
     }];
-    self.overlayContainer.hidden = wasHidden;
+    self.iconBtn.hidden = iconWas;
+    self.panel.hidden = panelWas;
     return img;
 }
 
@@ -585,7 +555,7 @@ static void SNWriteLog(NSString *line) {
             }
             completion(items);
         }];
-    req.recognitionLevel = VNRequestTextRecognitionLevelAccurate;
+    req.recognitionLevel = VNRequestTextRecognitionLevelFast;   // Fast：老 iPhone 上快数倍，短按钮文字足够
     req.recognitionLanguages = @[@"th-TH", @"en-US", @"zh-Hans"];
     req.usesLanguageCorrection = YES;
     // 违规检测只看中间弹窗区（归一化，原点左下）；执行链时全屏识别按钮
