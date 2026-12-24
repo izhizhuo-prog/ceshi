@@ -374,16 +374,30 @@ static void SNWriteLog(NSString *line) {
 - (NSString *)stateLine {
     if (self.fused) return @"已因违规停止\n不再自动开播";
     NSDate *now = [NSDate date];
-    // 下播、重开两个时刻都从本轮 T0 算起，同时显示，方便你核对
+    // 状态必须由「真实流程」驱动，绝不能按过了下播时间就报「已下播」（图1 的 bug）
+    if (self.chain.count > 0) {
+        // 正在执行关播 / 重开链
+        NSString *act = self.nextIsClose ? @"正在下播" : @"正在重开";
+        NSString *step = self.stepIndex < self.chain.count ? self.chain[self.stepIndex][@"name"] : @"";
+        NSString *line1 = [NSString stringWithFormat:@"%@… (%ld/%lu)", act,
+            (long)self.stepIndex + 1, (unsigned long)self.chain.count];
+        return [NSString stringWithFormat:@"%@\n%@", line1, step];
+    }
     NSTimeInterval closeRemain = [[self.cycleStart dateByAddingTimeInterval:[self closeMin] * 60.0] timeIntervalSinceDate:now];
     NSTimeInterval reopenRemain = [[self.cycleStart dateByAddingTimeInterval:[self reopenMin] * 60.0] timeIntervalSinceDate:now];
-    NSString *line1 = closeRemain > 0
-        ? [NSString stringWithFormat:@"下播倒计时 %@", [self formatRemain:closeRemain]]
-        : @"已下播，等待重开";
+    if (self.nextIsClose) {
+        // 还没下播：下播倒计时 + 重开倒计时（都从 T0 算）
+        NSString *line1 = closeRemain > 0
+            ? [NSString stringWithFormat:@"下播倒计时 %@", [self formatRemain:closeRemain]]
+            : @"准备下播…";
+        NSString *line2 = [NSString stringWithFormat:@"重开倒计时 %@", [self formatRemain:reopenRemain]];
+        return [NSString stringWithFormat:@"%@\n%@", line1, line2];
+    }
+    // 已确认关播流程完成，等待重开
     NSString *line2 = reopenRemain > 0
         ? [NSString stringWithFormat:@"重开倒计时 %@", [self formatRemain:reopenRemain]]
         : @"即将重开";
-    return [NSString stringWithFormat:@"%@\n%@", line1, line2];
+    return [NSString stringWithFormat:@"已下播，等待重开\n%@", line2];
 }
 
 - (void)refreshPanelInfo {
@@ -482,7 +496,11 @@ static void SNWriteLog(NSString *line) {
     return @[
         @{ @"name": @"点右上电源", @"tapPoint": [NSValue valueWithCGPoint:kSNPointPower],
            @"avoid": @[@"เยี่ยมมาก", @"จบ LIVE หรือไม่"] },
-        @{ @"name": @"确认结束直播", @"wait": @[@"จบตอนนี้"], @"tapKeyword": @"จบตอนนี้" },
+        // 认出弹窗标题或任一按钮即可；优先点「จบตอนนี้」命中框，认不出用兜底坐标（弹窗右侧按钮）
+        @{ @"name": @"确认结束直播",
+           @"wait": @[@"จบตอนนี้", @"จบ LIVE หรือไม่", @"ยกเลิก"],
+           @"tapKeyword": @"จบตอนนี้",
+           @"fallbackPoint": [NSValue valueWithCGPoint:CGPointMake(0.64, 0.55)] },
         @{ @"name": @"关闭总结页", @"wait": @[@"เยี่ยมมาก"], @"tapPoint": [NSValue valueWithCGPoint:kSNPointCloseX] },
         @{ @"name": @"回主页点+", @"avoid": @[@"เยี่ยมมาก", @"จบตอนนี้"],
            @"tapPoint": [NSValue valueWithCGPoint:kSNPointPlus] }
@@ -526,10 +544,10 @@ static void SNWriteLog(NSString *line) {
     BOOL panelWas = self.panel.hidden;
     self.iconBtn.hidden = YES;   // 抓屏时隐藏小图标/面板，避免自识别乱码
     self.panel.hidden = YES;
-    // scale=1 降采样：老 iPhone 上抓屏和 Vision 识别开销大幅下降，坐标仍按 point 归一化，不受影响
+    // scale=2 折中：比 3x 省、比 1x 清晰，保证泰文短词识别率；坐标仍按 point 归一化，不受影响
     UIGraphicsImageRendererFormat *fmt = [UIGraphicsImageRendererFormat defaultFormat];
     fmt.opaque = NO;
-    fmt.scale = 1.0;
+    fmt.scale = 2.0;
     UIGraphicsImageRenderer *renderer = [[UIGraphicsImageRenderer alloc] initWithBounds:window.bounds format:fmt];
     UIImage *img = [renderer imageWithActions:^(UIGraphicsImageRendererContext * _Nonnull ctx) {
         [window drawViewHierarchyInRect:window.bounds afterScreenUpdates:NO];
@@ -555,7 +573,7 @@ static void SNWriteLog(NSString *line) {
             }
             completion(items);
         }];
-    req.recognitionLevel = VNRequestTextRecognitionLevelFast;   // Fast：老 iPhone 上快数倍，短按钮文字足够
+    req.recognitionLevel = VNRequestTextRecognitionLevelAccurate;   // Accurate：泰文短词必须准确识别
     req.recognitionLanguages = @[@"th-TH", @"en-US", @"zh-Hans"];
     req.usesLanguageCorrection = YES;
     // 违规检测只看中间弹窗区（归一化，原点左下）；执行链时全屏识别按钮
@@ -798,7 +816,7 @@ static void SNWriteLog(NSString *line) {
         return;
     }
 
-    // 点关键词命中框
+    // 点关键词命中框；认不出但有兜底坐标时直接点兜底
     NSString *kw = step[@"tapKeyword"];
     if (kw) {
         CGPoint p;
@@ -807,6 +825,16 @@ static void SNWriteLog(NSString *line) {
         if ([self items:items hitKeyword:kw size:size tapX:tapX minY:minY point:&p]) {
             SNWriteLog([NSString stringWithFormat:@"步骤「%@」→ 点「%@」(%.0f,%.0f)", step[@"name"], kw, p.x, p.y]);
             [self tapAtPoint:p]; [self markTap];
+            self.stepIndex++;
+            self.stepEnterTime = [NSDate date];
+            return;
+        }
+        NSValue *fb = step[@"fallbackPoint"];
+        if (fb) {
+            CGPoint norm = [fb CGPointValue];
+            CGPoint fp = CGPointMake(norm.x * size.width, norm.y * size.height);
+            SNWriteLog([NSString stringWithFormat:@"步骤「%@」→ OCR 未命中「%@」，用兜底坐标(%.0f,%.0f)", step[@"name"], kw, fp.x, fp.y]);
+            [self tapAtPoint:fp]; [self markTap];
             self.stepIndex++;
             self.stepEnterTime = [NSDate date];
             return;
