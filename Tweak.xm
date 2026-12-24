@@ -33,6 +33,8 @@ static CGPoint const kSNPointPlus     = {0.50, 0.945};  // 主页底部中间 +
 static CGPoint const kSNPointDot      = {0.085, 0.25};  // 商品集 A 左边红色圆点
 static CGPoint const kSNPointBack     = {0.05, 0.085};  // 左上角 ＜
 static CGPoint const kSNPointOutside  = {0.50, 0.25};   // 白色商品框外的空白背景
+// 关播确认弹窗「จบ LIVE หรือไม่」的「จบตอนนี้(现在结束)」按钮，按真机图2 屏幕边界实测
+static CGPoint const kSNPointEndNow   = {0.70, 0.50};
 
 // 违规关键词（出现即熔断）
 static NSArray<NSString *> *SNViolationWords(void) {
@@ -91,6 +93,9 @@ static void SNWriteLog(NSString *line) {
 @property (nonatomic, strong) UIView   *panel;            // 展开态精致面板
 @property (nonatomic, strong) UILabel  *statusLabel;      // 面板里的倒计时/状态
 @property (nonatomic, strong) UILabel  *stepLabel;        // 面板里的执行进度
+@property (nonatomic, strong) UILabel  *diagLabel;        // 诊断：最近 OCR + 最近点击
+@property (nonatomic, copy)   NSString *lastOcrText;      // 诊断：最近识别文字
+@property (nonatomic, copy)   NSString *lastTapInfo;      // 诊断：最近点击详情
 @property (nonatomic, strong) UITextField *closeField;    // 下播分钟输入
 @property (nonatomic, strong) UITextField *reopenField;   // 重开分钟输入
 @property (nonatomic, strong) UIButton *saveBtn;          // 保存并开始
@@ -305,6 +310,18 @@ static void SNWriteLog(NSString *line) {
     step.hidden = YES;
     [panel addSubview:step];
     self.stepLabel = step;
+
+    // 诊断信息：最近一次 OCR 文字 + 最近一次点击（2 行小字），方便真机定位
+    UILabel *diag = [[UILabel alloc] init];
+    diag.font = [UIFont systemFontOfSize:9];
+    diag.numberOfLines = 3;
+    diag.textColor = [UIColor colorWithRed:0.45 green:0.48 blue:0.54 alpha:1];
+    diag.backgroundColor = [UIColor colorWithRed:0.97 green:0.97 blue:0.98 alpha:1];
+    diag.layer.cornerRadius = 6;
+    diag.textAlignment = NSTextAlignmentLeft;
+    diag.lineBreakMode = NSLineBreakByTruncatingTail;
+    [panel addSubview:diag];
+    self.diagLabel = diag;
 }
 
 - (void)layoutOverlayUI {
@@ -316,9 +333,9 @@ static void SNWriteLog(NSString *line) {
     // 小圆图标：右侧靠上
     self.iconBtn.frame = CGRectMake(w - 50, h * 0.22, 36, 36);
 
-    // 面板：居中，宽 w-40，高 344
+    // 面板：居中，宽 w-40，高 400
     CGFloat pw = w - 40;
-    CGFloat ph = 344;
+    CGFloat ph = 400;
     self.panel.frame = CGRectMake(20, (h - ph) * 0.40, pw, ph);
 
     [self.panel viewWithTag:100].frame = CGRectMake(18, 16, 160, 24);       // 标题
@@ -337,7 +354,8 @@ static void SNWriteLog(NSString *line) {
 
     self.saveBtn.frame = CGRectMake(16, 260, pw - 32, 46);
     self.reenableBtn.frame = CGRectMake(16, 260, pw - 32, 46);
-    self.stepLabel.frame = CGRectMake(16, 310, pw - 32, 24);
+    self.stepLabel.frame = CGRectMake(16, 310, pw - 32, 22);
+    self.diagLabel.frame = CGRectMake(16, 336, pw - 32, 52);
 }
 
 - (void)ensureOverlay {
@@ -421,6 +439,12 @@ static void SNWriteLog(NSString *line) {
     } else {
         self.stepLabel.hidden = YES;
     }
+    // 诊断行：把「最近识别」和「最近点击」显示出来，真机截图即可定位问题
+    NSString *ocr = self.lastOcrText.length > 70
+        ? [self.lastOcrText substringToIndex:70] : (self.lastOcrText ?: @"(尚未识别)");
+    NSString *tap = self.lastTapInfo ?: @"(尚未点击)";
+    self.diagLabel.text = [NSString stringWithFormat:@"识别:%@\n点击:%@", ocr, tap];
+    self.diagLabel.hidden = NO;
 }
 
 - (void)updateOverlayWithText:(NSString *)ocrText {
@@ -496,11 +520,11 @@ static void SNWriteLog(NSString *line) {
     return @[
         @{ @"name": @"点右上电源", @"tapPoint": [NSValue valueWithCGPoint:kSNPointPower],
            @"avoid": @[@"เยี่ยมมาก", @"จบ LIVE หรือไม่"] },
-        // 认出弹窗标题或任一按钮即可；优先点「จบตอนนี้」命中框，认不出用兜底坐标（弹窗右侧按钮）
+        // 主路径：OCR 识别「จบตอนนี้」点命中框中心（弹窗挪动也能自适应）；
+        // 认不出时才用实测坐标兜底，绝不放弃识别
         @{ @"name": @"确认结束直播",
-           @"wait": @[@"จบตอนนี้", @"จบ LIVE หรือไม่", @"ยกเลิก"],
            @"tapKeyword": @"จบตอนนี้",
-           @"fallbackPoint": [NSValue valueWithCGPoint:CGPointMake(0.64, 0.55)] },
+           @"fallbackPoint": [NSValue valueWithCGPoint:kSNPointEndNow] },
         @{ @"name": @"关闭总结页", @"wait": @[@"เยี่ยมมาก"], @"tapPoint": [NSValue valueWithCGPoint:kSNPointCloseX] },
         @{ @"name": @"回主页点+", @"avoid": @[@"เยี่ยมมาก", @"จบตอนนี้"],
            @"tapPoint": [NSValue valueWithCGPoint:kSNPointPlus] }
@@ -681,6 +705,7 @@ static void SNWriteLog(NSString *line) {
                         NSMutableArray *texts = [NSMutableArray array];
                         for (NSDictionary *i in clean) [texts addObject:i[@"text"]];
                         NSString *joined = texts.count ? [texts componentsJoinedByString:@" | "] : @"(无文字)";
+                        weakSelf.lastOcrText = joined;
                         SNWriteLog([@"识别: " stringByAppendingString:joined]);
                         [weakSelf handleItems:clean text:joined size:imgSize];
                         [weakSelf updateOverlayWithText:joined];
@@ -861,6 +886,10 @@ static void SNWriteLog(NSString *line) {
     UIWindow *win = [self baseWindow];   // 明确排除悬浮窗口，避免误点到浮层
     if (!win) return;
     UIView *hit = [win hitTest:point withEvent:nil];
+    CGSize ws = win.bounds.size;
+    self.lastTapInfo = [NSString stringWithFormat:@"(%.2f,%.2f)→%@",
+        ws.width > 0 ? point.x / ws.width : 0, ws.height > 0 ? point.y / ws.height : 0,
+        hit ? NSStringFromClass(hit.class) : @"空"];
     if (!hit) {
         SNWriteLog(@"点击位置没有可响应视图");
         return;
