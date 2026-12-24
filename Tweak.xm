@@ -866,16 +866,46 @@ static void SNWriteLog(NSString *line) {
         return;
     }
 
+    // 1) 标准 UIControl：直接发 TouchUpInside
     UIView *v = hit;
     while (v) {
         if ([v isKindOfClass:[UIControl class]]) {
             UIControl *c = (UIControl *)v;
             [c sendActionsForControlEvents:UIControlEventTouchUpInside];
+            SNWriteLog([NSString stringWithFormat:@"UIControl 点击: %@", NSStringFromClass(c.class)]);
             return;
         }
         v = v.superview;
     }
 
+    // 2) 自定义 view（如 TikTok 弹窗按钮，靠手势识别器）：
+    //    直接调 touchesBegan/Ended 不会触发 UIGestureRecognizer，
+    //    必须经 UIApplication sendEvent: 走系统完整分发，才能触发手势识别。
+    @try {
+        UITouch *touch = [[UITouch alloc] init];
+        [touch setValue:win forKey:@"_window"];
+        [touch setValue:hit forKey:@"_view"];
+        [touch setValue:[NSValue valueWithCGPoint:point] forKey:@"_locationInWindow"];
+        [touch setValue:[NSValue valueWithCGPoint:point] forKey:@"_previousLocationInWindow"];
+        [touch setValue:@(UITouchPhaseBegan) forKey:@"_phase"];
+        [touch setValue:@(1) forKey:@"_tapCount"];
+        [touch setValue:[NSDate date] forKey:@"_timestamp"];
+        NSSet *touches = [NSSet setWithObject:touch];
+        UIEvent *event = [[UIEvent alloc] init];
+        [event setValue:touches forKey:@"_allTouches"];
+        [event setValue:@(UIEventTypeTouches) forKey:@"_type"];
+        [event setValue:win forKey:@"_window"];
+        [[UIApplication sharedApplication] sendEvent:event];   // Began：交给系统分发并挂上手势识别器
+        [touch setValue:@(UITouchPhaseEnded) forKey:@"_phase"];
+        [touch setValue:[NSDate date] forKey:@"_timestamp"];
+        [[UIApplication sharedApplication] sendEvent:event];   // Ended：触发 tap 手势识别
+        SNWriteLog([NSString stringWithFormat:@"sendEvent 点击(含手势): %@", NSStringFromClass(hit.class)]);
+        return;
+    } @catch (NSException *ex) {
+        SNWriteLog([NSString stringWithFormat:@"sendEvent 失败: %@", ex.reason]);
+    }
+
+    // 3) 兜底：直接 touchesBegan/Ended
     @try {
         UITouch *touch = [[UITouch alloc] init];
         [touch setValue:win forKey:@"_window"];
@@ -892,7 +922,7 @@ static void SNWriteLog(NSString *line) {
         [hit touchesBegan:touches withEvent:event];
         [touch setValue:@(UITouchPhaseEnded) forKey:@"_phase"];
         [hit touchesEnded:touches withEvent:event];
-        SNWriteLog([NSString stringWithFormat:@"合成触摸点击: %@", NSStringFromClass(hit.class)]);
+        SNWriteLog([NSString stringWithFormat:@"合成触摸兜底点击: %@", NSStringFromClass(hit.class)]);
     } @catch (NSException *ex) {
         SNWriteLog([NSString stringWithFormat:@"合成触摸失败: %@", ex.reason]);
     }
