@@ -2,7 +2,7 @@
 #import <Vision/Vision.h>
 
 // ============================================================
-//  TikTok 自动上下播 —— 定时关播/重开 + 违规熔断（泰文版）
+//  TikTok 自动上下播 —— 定时关播/重开 + 违规熔断（中/英/泰三语通用版）
 //
 //  用法：注入一次后，屏幕右侧有个小圆图标，点它展开精致面板：
 //        填「多少分钟后下播」「多少分钟后重开」（分钟，须大于下播），
@@ -36,17 +36,32 @@ static CGPoint const kSNPointOutside  = {0.50, 0.25};   // 白色商品框外的
 // 关播确认弹窗「จบ LIVE หรือไม่」的「จบตอนนี้(现在结束)」按钮，按真机图2 屏幕边界实测
 static CGPoint const kSNPointEndNow   = {0.70, 0.50};
 
-// 违规关键词（出现即熔断）
+// 违规关键词（出现即熔断）—— 中/英/泰三语
 static NSArray<NSString *> *SNViolationWords(void) {
-    return @[@"การละเมิด", @"ถูกยกเลิก", @"แนวทางปฏิบัติ", @"violation", @"policy"];
+    return @[@"การละเมิด", @"ถูกยกเลิก", @"แนวทางปฏิบัติ",
+             @"违规", @"违反", @"已被取消", @"直播已结束", @"社区准则", @"政策",
+             @"violation", @"policy", @"violated", @"canceled", @"cancelled"];
 }
-// 「已被取消」类（点确定后系统已自动下播，不用再点下播）
+// 「已被取消」类（点确定后系统已自动下播，不用再点下播）—— 中/英/泰三语
 static NSArray<NSString *> *SNCancelledWords(void) {
-    return @[@"ถูกยกเลิก", @"LIVE ถูกยกเลิกแล้ว", @"ถูกยกเลิกแล้ว"];
+    return @[@"ถูกยกเลิก", @"LIVE ถูกยกเลิกแล้ว", @"ถูกยกเลิกแล้ว",
+             @"已被取消", @"直播已被取消", @"LIVE 已被取消",
+             @"has been canceled", @"has been cancelled", @"live ended"];
 }
-// 弹窗里的「确定」类按钮
+// 弹窗里的「确定」类按钮 —— 中/英/泰三语
 static NSArray<NSString *> *SNConfirmWords(void) {
-    return @[@"ตกลง", @"ยืนยัน", @"ดูรายละเอียด", @"OK", @"Confirm"];
+    return @[@"ตกลง", @"ยืนยัน", @"ดูรายละเอียด",
+             @"确定", @"确认", @"知道了", @"我明白了", @"好的",
+             @"OK", @"Confirm", @"Got it", @"Understood"];
+}
+
+// 汇总三语关键词的小工具
+static NSArray<NSString *> *SNWords(NSArray<NSString *> *th, NSArray<NSString *> *zh, NSArray<NSString *> *en) {
+    NSMutableArray *all = [NSMutableArray array];
+    if (th) [all addObjectsFromArray:th];
+    if (zh) [all addObjectsFromArray:zh];
+    if (en) [all addObjectsFromArray:en];
+    return all;
 }
 
 #pragma mark - 日志
@@ -443,7 +458,7 @@ static void SNWriteLog(NSString *line) {
     NSString *ocr = self.lastOcrText.length > 70
         ? [self.lastOcrText substringToIndex:70] : (self.lastOcrText ?: @"(尚未识别)");
     NSString *tap = self.lastTapInfo ?: @"(尚未点击)";
-    self.diagLabel.text = [NSString stringWithFormat:@"识别:%@\n点击:%@", ocr, tap];
+    self.diagLabel.text = [NSString stringWithFormat:@"引擎:中+英(无泰文)\n识别:%@\n点击:%@", ocr, tap];
     self.diagLabel.hidden = NO;
 }
 
@@ -517,44 +532,57 @@ static void SNWriteLog(NSString *line) {
 
 - (NSArray<NSDictionary *> *)closeChain {
     // 关播：电源 → 确认结束 → 关总结页 → 回主页点+
+    // 所有文字条件都用「中/英/泰」三语，无论 TikTok 显示哪种语言都能认
+    NSArray *endNow = SNWords(@[@"จบตอนนี้"], @[@"结束直播", @"现在结束", @"立即结束", @"结束"], @[@"End now", @"End LIVE"]);
+    NSArray *endDlg = SNWords(@[@"จบ LIVE หรือไม่"], @[@"结束直播", @"确定要结束"], @[@"End LIVE"]);
+    NSArray *summary = SNWords(@[@"เยี่ยมมาก"], @[@"直播总结", @"太棒了", @"完成", @"数据"], @[@"LIVE summary", @"Great", @"Summary"]);
     return @[
         @{ @"name": @"点右上电源", @"tapPoint": [NSValue valueWithCGPoint:kSNPointPower],
-           @"avoid": @[@"เยี่ยมมาก", @"จบ LIVE หรือไม่"] },
-        // 主路径：OCR 识别「จบตอนนี้」点命中框中心（弹窗挪动也能自适应）；
+           @"avoid": endDlg },
+        // 主路径：OCR 识别结束按钮文字点命中框中心（弹窗挪动也能自适应）；
         // 认不出时才用实测坐标兜底，绝不放弃识别
         @{ @"name": @"确认结束直播",
-           @"tapKeyword": @"จบตอนนี้",
+           @"tapKeyword": endNow,
            @"fallbackPoint": [NSValue valueWithCGPoint:kSNPointEndNow] },
-        @{ @"name": @"关闭总结页", @"wait": @[@"เยี่ยมมาก"], @"tapPoint": [NSValue valueWithCGPoint:kSNPointCloseX] },
-        @{ @"name": @"回主页点+", @"avoid": @[@"เยี่ยมมาก", @"จบตอนนี้"],
+        @{ @"name": @"关闭总结页", @"wait": summary, @"tapPoint": [NSValue valueWithCGPoint:kSNPointCloseX] },
+        @{ @"name": @"回主页点+", @"avoid": SNWords(nil, @[@"结束直播", @"现在结束"], @[@"End now"]),
            @"tapPoint": [NSValue valueWithCGPoint:kSNPointPlus] }
     ];
 }
 
 - (NSArray<NSDictionary *> *)openChain {
-    // 重开：LIVE → 添加产品入口(ร้านค้า/ธุรกิจ) → ... → เริ่ม LIVE
+    // 重开：LIVE → 添加产品入口(ร้านค้า/ธุรกิจ / 购物 / Business) → ... → เริ่ม LIVE / 开始直播
+    NSArray *liveTab = @[@"LIVE"];
+    NSArray *shopBtn = SNWords(@[@"ร้านค้า"], @[@"购物", @"商店"], @[@"Shopping"]);
+    NSArray *bizBtn = SNWords(@[@"ธุรกิจ"], @[@"商家", @"商业"], @[@"Business"]);
+    NSArray *addProduct = SNWords(@[@"เพิ่มสินค้า"], @[@"添加商品", @"添加产品", @"选品"], @[@"Add product", @"Add items"]);
+    NSArray *selectForLive = SNWords(@[@"เลือกสินค้าสำหรับ LIVE"], @[@"选择商品", @"为直播选品"], @[@"Select products"]);
+    NSArray *productSet = SNWords(@[@"ชุดสินค้าสำหรับ LIVE"], @[@"商品集", @"商品组"], @[@"Product set"]);
+    NSArray *productSetRow = SNWords(@[@"ชุดสินค้า LIVE", @"เพิ่มทั้งหมด"], @[@"商品集", @"全部添加"], @[@"Add all"]);
+    NSArray *addAll = SNWords(@[@"เพิ่มทั้งหมด"], @[@"添加全部", @"全部添加", @"添加所有"], @[@"Add all"]);
+    NSArray *startLive = SNWords(@[@"เริ่ม LIVE"], @[@"开始直播", @"开启直播", @"开播"], @[@"Go LIVE", @"Start LIVE"]);
     return @[
-        @{ @"name": @"点底部LIVE", @"wait": @[@"LIVE"], @"tapKeyword": @"LIVE",
+        @{ @"name": @"点底部LIVE", @"wait": liveTab, @"tapKeyword": liveTab,
            @"minY": @0.85 },
         @{ @"name": @"添加产品入口",
            @"choices": @[
-               @{ @"keyword": @"ร้านค้า", @"tapKeyword": @"ร้านค้า", @"goto": @3 },
-               @{ @"keyword": @"ธุรกิจ", @"tapKeyword": @"ธุรกิจ", @"goto": @2 }
+               @{ @"keyword": shopBtn, @"tapKeyword": shopBtn, @"goto": @3 },
+               @{ @"keyword": bizBtn, @"tapKeyword": bizBtn, @"goto": @2 }
            ] },
-        @{ @"name": @"点TikTok Shop", @"wait": @[@"TikTok Shop"], @"tapKeyword": @"TikTok Shop" },
-        @{ @"name": @"点添加商品", @"wait": @[@"เลือกสินค้าสำหรับ LIVE"],
-           @"tapKeyword": @"เพิ่มสินค้า", @"minY": @0.80 },
-        @{ @"name": @"选商品集行", @"wait": @[@"ชุดสินค้าสำหรับ LIVE"],
-           @"tapKeyword": @"ชุดสินค้าสำหรับ LIVE", @"tapX": @0.10 },
-        @{ @"name": @"商品集选红点", @"wait": @[@"ชุดสินค้า LIVE", @"เพิ่มทั้งหมด"],
+        @{ @"name": @"点TikTok Shop", @"wait": @[@"TikTok Shop"], @"tapKeyword": @[@"TikTok Shop"] },
+        @{ @"name": @"点添加商品", @"wait": selectForLive,
+           @"tapKeyword": addProduct, @"minY": @0.80 },
+        @{ @"name": @"选商品集行", @"wait": productSet,
+           @"tapKeyword": productSet, @"tapX": @0.10 },
+        @{ @"name": @"商品集选红点", @"wait": productSetRow,
            @"tapPoint": [NSValue valueWithCGPoint:kSNPointDot] },
-        @{ @"name": @"点添加全部", @"wait": @[@"เพิ่มทั้งหมด"],
-           @"tapKeyword": @"เพิ่มทั้งหมด", @"minY": @0.80 },
+        @{ @"name": @"点添加全部", @"wait": addAll,
+           @"tapKeyword": addAll, @"minY": @0.80 },
         @{ @"name": @"返回第1次", @"tapPoint": [NSValue valueWithCGPoint:kSNPointBack] },
         @{ @"name": @"返回第2次", @"tapPoint": [NSValue valueWithCGPoint:kSNPointBack] },
         @{ @"name": @"点白框外空白", @"tapPoint": [NSValue valueWithCGPoint:kSNPointOutside] },
-        @{ @"name": @"点开始直播", @"wait": @[@"เริ่ม LIVE"],
-           @"tapKeyword": @"เริ่ม LIVE", @"minY": @0.70 }
+        @{ @"name": @"点开始直播", @"wait": startLive,
+           @"tapKeyword": startLive, @"minY": @0.70 }
     ];
 }
 
@@ -597,9 +625,26 @@ static void SNWriteLog(NSString *line) {
             }
             completion(items);
         }];
-    req.recognitionLevel = VNRequestTextRecognitionLevelAccurate;   // Accurate：泰文短词必须准确识别
-    req.recognitionLanguages = @[@"th-TH", @"en-US", @"zh-Hans"];
+    req.recognitionLevel = VNRequestTextRecognitionLevelAccurate;
+    // 关键修复：Apple Vision 的 VNRecognizeTextRequest 至今**不支持泰文 th-TH**。
+    // 之前写 @[@"th-TH",@"en-US",@"zh-Hans"] 会让整个请求直接报错、results 为空，
+    // 连英文 LIVE / OK 都认不出，这才是「怎么都识别不了」的真凶。
+    // 且 Apple 规定：中文只能与英文搭配，不能和任何其他语言混用。
+    // 所以固定用合法组合 en-US + zh-Hans，并把本机真实支持的语言打到诊断行。
+    req.recognitionLanguages = @[@"en-US", @"zh-Hans"];
     req.usesLanguageCorrection = YES;
+    // 记录本机 Vision 实际支持的语言（只打印一次），方便真机一眼确认是否支持泰文
+    static dispatch_once_t onceLang;
+    dispatch_once(&onceLang, ^{
+        if (@available(iOS 15.0, *)) {
+            NSError *supErr = nil;
+            NSArray<NSString *> *sup = [req supportedRecognitionLanguagesAndReturnError:&supErr];
+            SNWriteLog([NSString stringWithFormat:@"本机 Vision 支持语言: %@",
+                        sup ? [sup componentsJoinedByString:@","] : @"(查询失败)"]);
+        } else {
+            SNWriteLog(@"本机 Vision 支持语言: en-US + zh-Hans (iOS 13/14)");
+        }
+    });
     // 违规检测只看中间弹窗区（归一化，原点左下）；执行链时全屏识别按钮
     if (centerOnly) {
         req.regionOfInterest = CGRectMake(0.08, 0.22, 0.84, 0.56);
@@ -619,15 +664,22 @@ static void SNWriteLog(NSString *line) {
     return NO;
 }
 
-// 找命中某个关键词的框，返回点击点（tapX: 0=左边缘, 0.5=中心, 1=右边缘）
+// 找命中某个关键词（或任意候选词数组）的框，返回点击点（tapX: 0=左边缘, 0.5=中心, 1=右边缘）
 - (BOOL)items:(NSArray<NSDictionary *> *)items
-   hitKeyword:(NSString *)keyword
+   hitKeyword:(id)keyword
          size:(CGSize)size
          tapX:(CGFloat)tapX
        minY:(CGFloat)minY
        point:(CGPoint *)outPoint {
+    NSArray<NSString *> *kws = [keyword isKindOfClass:[NSArray class]]
+        ? keyword : @[keyword];
     for (NSDictionary *item in items) {
-        if (![item[@"text"] containsString:keyword]) continue;
+        NSString *t = item[@"text"];
+        BOOL matched = NO;
+        for (NSString *kw in kws) {
+            if ([t containsString:kw]) { matched = YES; break; }
+        }
+        if (!matched) continue;
         CGRect norm = [item[@"box"] CGRectValue];
         CGFloat x = norm.origin.x * size.width;
         CGFloat y = (1.0f - norm.origin.y - norm.size.height) * size.height;
@@ -813,7 +865,11 @@ static void SNWriteLog(NSString *line) {
     NSArray *choices = step[@"choices"];
     if (choices.count) {
         for (NSDictionary *ch in choices) {
-            if ([joined containsString:ch[@"keyword"]]) {
+            id ck = ch[@"keyword"];
+            BOOL kwHit = [ck isKindOfClass:[NSArray class]]
+                ? [self text:joined containsAny:ck]
+                : [joined containsString:ck];
+            if (kwHit) {
                 CGPoint p;
                 if ([self items:items hitKeyword:ch[@"tapKeyword"] size:size tapX:0.5 minY:0 point:&p]) {
                     SNWriteLog([NSString stringWithFormat:@"分支命中「%@」→ 点「%@」", ch[@"keyword"], ch[@"tapKeyword"]]);
