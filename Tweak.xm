@@ -174,7 +174,7 @@ static void SNShowOnScreen(NSString *text) {
 - (void)tapAtText:(NSString *)keyword nearBox:(CGRect)box {
     UIWindow *win = UIApplication.sharedApplication.windows.firstObject;
     __block UIControl *target = nil;
-    [self walkView:win.rootView block:^(UIView *v) {
+    [self walkView:win.rootViewController.view block:^(UIView *v) {
         if (target || v.hidden || v.alpha < 0.01) return;
         if (![v isKindOfClass:UIControl.class]) return;
         if (!CGRectIntersectsRect(v.frame, CGRectInset(box, -30, -30))) return;
