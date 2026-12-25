@@ -1,6 +1,15 @@
 #import <UIKit/UIKit.h>
 #import <Vision/Vision.h>
 
+// 点击策略轮换顺序：sendEvent(0) → 手势target直调(3) → 直接touches(1) → Moved+sendEvent(2)
+// TikTok 底部「直播」这类自定义 UIView 最吃「手势target直调」，故放在第 2 顺位尽快尝试。
+static NSInteger SNNextTapStrategy(NSInteger cur) {
+    if (cur == 0) return 3;
+    if (cur == 3) return 1;
+    if (cur == 1) return 2;
+    return 0;   // cur == 2 -> 0
+}
+
 // ============================================================
 //  TikTok 自动循环开播/下播 + 违规熔断 + 商品讲解（中文界面，文字识别自适应）
 //
@@ -211,6 +220,7 @@ static void SNWriteLog(NSString *line) {
 @property (nonatomic, assign) NSInteger tapStrategy;      // 点击策略轮换：0=sendEvent 1=直接touches 2=Moved+sendEvent 3=手势target
 @property (nonatomic, copy)   NSString *lastTapOcrText;   // 上次点击时识别的文字（若下一轮不变=点击没生效，换策略）
 @property (nonatomic, copy)   NSString *lastAdaptiveTapTag; // 上次点击的规则 tag（同一规则连续点无效才换策略）
+@property (nonatomic, assign) NSInteger sameRuleTapCount; // 同一规则连续点击次数（用于快速轮换策略+触发view诊断）
 @property (nonatomic, assign) NSInteger loopLeft;          // 剩余循环次数（默认 99，每轮减 1）
 @property (nonatomic, assign) double    nextCloseMin;      // 本轮实际下播总分钟（开播成功时锁定，避免随机漂移）
 @property (nonatomic, assign) double    nextReopenMin;     // 本轮实际重开等待分钟（下播完成时锁定）
@@ -242,6 +252,8 @@ static void SNWriteLog(NSString *line) {
 @property (nonatomic, strong) UIButton *exportBtn;          // 日志窗口「导出日志」
 + (instancetype)shared;
 - (void)scheduleScan;
+- (BOOL)text:(NSString *)a similarTo:(NSString *)b;
+- (void)dumpViewsNearPoint:(CGPoint)point inWindow:(UIWindow *)win;
 @end
 
 @implementation SNAutomationEngine
@@ -1293,7 +1305,7 @@ static void SNWriteLog(NSString *line) {
         self.adaptiveFlags = [NSMutableSet set];
         self.lastTapOcrText = nil;
         self.lastAdaptiveTapTag = nil;
-        self.tapStrategy = (self.tapStrategy + 1) % 4;   // 自愈后也换一种点击方式再试
+        self.tapStrategy = SNNextTapStrategy(self.tapStrategy);   // 自愈后也换一种点击方式再试
         SNWriteLog([NSString stringWithFormat:@"【卡住自愈 #%ld】超过20秒无点击进展，点左上X退回(%.0f,%.0f)重走，并切换点击策略→策略%ld；识别:%@",
                     (long)self.stuckRecoverCount, ep.x, ep.y, (long)self.tapStrategy, joined]);
         [self refreshPanelInfo];
@@ -1350,13 +1362,24 @@ static void SNWriteLog(NSString *line) {
         }
         if (!hit) continue;   // 本规则动作未命中，尝试下一条规则
 
-        // 点击策略轮换：同一条规则、点了之后屏幕文字完全没变 = 上次点击没生效
+        // 点击策略轮换：同一条规则、点了之后屏幕文字基本没变 = 上次点击没生效
         // （典型：TikTok 底部「直播」标签不吃 sendEvent 合成触摸）。自动换下一种点击方式。
-        if (self.lastTapOcrText && [joined isEqualToString:self.lastTapOcrText] &&
-            [self.lastAdaptiveTapTag isEqualToString:tag]) {
-            self.tapStrategy = (self.tapStrategy + 1) % 4;
-            SNWriteLog([NSString stringWithFormat:@"上次「%@」点击未改变页面，自动切换点击策略→策略%ld",
-                        r[@"name"], (long)self.tapStrategy]);
+        // 说明：OCR 每次空格/顺序会微变，不能用整串 isEqualToString，改用「词集合相似度」判断页面是否真变了。
+        BOOL samePage = NO;
+        if (self.lastTapOcrText && [self.lastAdaptiveTapTag isEqualToString:tag]) {
+            samePage = [self text:joined similarTo:self.lastTapOcrText];
+        }
+        if ([self.lastAdaptiveTapTag isEqualToString:tag]) {
+            self.sameRuleTapCount = samePage ? self.sameRuleTapCount + 1 : 1;
+        } else {
+            self.sameRuleTapCount = 1;
+        }
+        if (samePage && self.sameRuleTapCount >= 2) {
+            self.tapStrategy = SNNextTapStrategy(self.tapStrategy);
+            SNWriteLog([NSString stringWithFormat:@"「%@」连续%ld次点击页面未变，自动切换点击策略→策略%ld",
+                        r[@"name"], (long)self.sameRuleTapCount, (long)self.tapStrategy]);
+            // 换策略时 dump 点击坐标附近的 view 层级，一次定位真正可点的控件
+            [self dumpViewsNearPoint:p inWindow:[self baseWindow]];
         }
         self.lastTapOcrText = joined;
         self.lastAdaptiveTapTag = tag;
@@ -1631,15 +1654,19 @@ static void SNWriteLog(NSString *line) {
     if (!window) return nil;
     BOOL iconWas = self.iconBtn.hidden;
     BOOL panelWas = self.panel.hidden;
+    BOOL logWas = self.logPanel.hidden;
     CGFloat iconAlpha = self.iconBtn.alpha;
     CGFloat panelAlpha = self.panel.alpha;
-    // 抓屏时彻底隐藏小图标/面板，避免把自己的「1 / 1.5 / 4/11」抓进去自识别。
+    CGFloat logAlpha = self.logPanel.alpha;
+    // 抓屏时彻底隐藏小图标/面板/日志窗口，避免把自己的文字抓进去自识别。
     // 关键：afterScreenUpdates:YES 才会强制提交 hidden/alpha 变化；
-    // 之前用 NO 导致隐藏没生效，面板文字混进 OCR 变成乱码。
+    // 日志窗口开着时若不隐藏，整屏日志文字会混进 OCR 干扰页面判断。
     self.iconBtn.hidden = YES;
     self.panel.hidden = YES;
+    self.logPanel.hidden = YES;
     self.iconBtn.alpha = 0;
     self.panel.alpha = 0;
+    self.logPanel.alpha = 0;
     UIGraphicsImageRendererFormat *fmt = [UIGraphicsImageRendererFormat defaultFormat];
     fmt.opaque = NO;
     fmt.scale = 2.0;
@@ -1649,8 +1676,10 @@ static void SNWriteLog(NSString *line) {
     }];
     self.iconBtn.hidden = iconWas;
     self.panel.hidden = panelWas;
+    self.logPanel.hidden = logWas;
     self.iconBtn.alpha = iconAlpha;
     self.panel.alpha = panelAlpha;
+    self.logPanel.alpha = logAlpha;
     return img;
 }
 
@@ -2285,9 +2314,83 @@ static void SNWriteLog(NSString *line) {
     return event;
 }
 
+// 判断两次 OCR 文字是否「基本是同一页」：忽略空格/标点/数字微变，用词集合重合度。
+// 拍摄页 OCR 每次空格和顺序都在变，不能用整串相等，否则策略轮换永远不触发。
+- (BOOL)text:(NSString *)a similarTo:(NSString *)b {
+    NSCharacterSet *sep = [NSCharacterSet characterSetWithCharactersInString:
+                           @" |，。、！？:：;；/\\()（）[]【】-+•·"];
+    NSMutableSet *sa = [NSMutableSet set];
+    for (NSString *w in [a componentsSeparatedByCharactersInSet:sep]) {
+        NSString *t = [w stringByTrimmingCharactersInSet:[NSCharacterSet whitespaceAndNewlineCharacterSet]];
+        if (t.length >= 1) [sa addObject:t];
+    }
+    NSMutableSet *sb = [NSMutableSet set];
+    for (NSString *w in [b componentsSeparatedByCharactersInSet:sep]) {
+        NSString *t = [w stringByTrimmingCharactersInSet:[NSCharacterSet whitespaceAndNewlineCharacterSet]];
+        if (t.length >= 1) [sb addObject:t];
+    }
+    if (sa.count == 0 || sb.count == 0) return [a isEqualToString:b];
+    NSMutableSet *inter = [sa mutableCopy];
+    [inter intersectSet:sb];
+    NSMutableSet *uni = [sa mutableCopy];
+    [uni unionSet:sb];
+    double jaccard = (double)inter.count / (double)uni.count;
+    return jaccard >= 0.72;   // 重合度 >=72% 视为同一页（点击没生效）
+}
+
+// 点击某坐标始终无反应时，dump 该点命中 view 及其父链 4 层 + 附近子 view 的
+// class/frame/手势/target-action，写进日志，让下次可以一次对准真正可点的「直播」tab。
+- (void)dumpViewsNearPoint:(CGPoint)point inWindow:(UIWindow *)win {
+    if (!win) return;
+    UIView *hit = [win hitTest:point withEvent:nil];
+    if (!hit) { SNWriteLog(@"view诊断: 点击坐标无命中视图"); return; }
+    CGSize ws = win.bounds.size;
+    NSMutableArray *lines = [NSMutableArray array];
+    UIView *v = hit;
+    int depth = 0;
+    while (v && depth < 5) {
+        CGRect f = [v convertRect:v.bounds toView:win];
+        CGFloat nx = ws.width > 0 ? f.origin.x / ws.width : 0;
+        CGFloat ny = ws.height > 0 ? f.origin.y / ws.height : 0;
+        CGFloat nw = ws.width > 0 ? f.size.width / ws.width : 0;
+        CGFloat nh = ws.height > 0 ? f.size.height / ws.height : 0;
+        NSMutableString *s = [NSMutableString stringWithFormat:
+            @"  L%d %@ frame=(%.2f,%.2f,%.2f,%.2f) inter=%@ tag=%ld",
+            depth, NSStringFromClass(v.class), nx, ny, nw, nh,
+            v.userInteractionEnabled ? @"Y" : @"N", (long)v.tag];
+        NSArray *gs = v.gestureRecognizers;
+        if (gs.count) {
+            [s appendString:@" 手势:"];
+            for (UIGestureRecognizer *g in gs) {
+                NSString *actStr = @"";
+                NSArray *ts = nil;
+                @try { ts = [g valueForKey:@"_targets"]; } @catch (NSException *e) {}
+                for (id tObj in ts) {
+                    NSString *act = nil;
+                    @try { act = [tObj valueForKey:@"_action"]; } @catch (NSException *e) {}
+                    if (act) { actStr = act; break; }
+                }
+                [s appendFormat:@" %@(%@%@)", NSStringFromClass(g.class),
+                 g.enabled ? @"开" : @"关", actStr.length ? [NSString stringWithFormat:@":%@", actStr] : @""];
+            }
+        }
+        [lines addObject:s];
+        v = v.superview;
+        depth++;
+    }
+    SNWriteLog([NSString stringWithFormat:@"view诊断(点击 %.0f,%.0f 命中链):\n%@",
+                point.x, point.y, [lines componentsJoinedByString:@"\n"]]);
+}
+
 - (void)tapAtPoint:(CGPoint)point {
     UIWindow *win = [self baseWindow];   // 明确排除悬浮窗口，避免误点到浮层
     if (!win) return;
+    // 点击落点若被自己的浮层/日志窗口挡住，整个点击过程都隐藏浮层，保证点到 TikTok 真实界面
+    BOOL ih = self.iconBtn.hidden, ph = self.panel.hidden, lh = self.logPanel.hidden;
+    CGFloat ia = self.iconBtn.alpha, pa = self.panel.alpha, la = self.logPanel.alpha;
+    self.iconBtn.hidden = YES; self.panel.hidden = YES; self.logPanel.hidden = YES;
+    self.iconBtn.alpha = 0; self.panel.alpha = 0; self.logPanel.alpha = 0;
+    @try {
     UIView *hit = [win hitTest:point withEvent:nil];
     CGSize ws = win.bounds.size;
     NSInteger strat = self.tapStrategy % 4;
@@ -2312,7 +2415,6 @@ static void SNWriteLog(NSString *line) {
     }
 
     NSInteger tid = (NSInteger)(arc4random_uniform(100000) + 1);
-    @try {
         // 策略 0 / 2：经 UIApplication sendEvent: 走系统完整分发，触发手势识别器
         //   strat 2 多插一个 Moved 阶段 + 稍长按压，兼容需要先 Began→Moved→Ended 的自定义 tab
         if (strat == 0 || strat == 2) {
@@ -2407,6 +2509,9 @@ static void SNWriteLog(NSString *line) {
         }
     } @catch (NSException *ex) {
         SNWriteLog([NSString stringWithFormat:@"点击策略%ld失败: %@", (long)strat, ex.reason]);
+    } @finally {
+        self.iconBtn.hidden = ih; self.panel.hidden = ph; self.logPanel.hidden = lh;
+        self.iconBtn.alpha = ia; self.panel.alpha = pa; self.logPanel.alpha = la;
     }
 }
 @end
