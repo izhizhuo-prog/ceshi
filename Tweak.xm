@@ -180,9 +180,8 @@ static BOOL SNClassOverridesTouches(Class cls) {
 //  TikTok 自动循环开播/下播 + 违规熔断 + 商品讲解（中文界面，文字识别自适应）
 //
 //  【测试版 kSNTestMode = YES】快速验证整条闭环：
-//        点「▶ 一键开播」后 10 秒进入开播 → 开播后 1 分钟下播 →
-//        下播后 30 秒循环重开；讲解间隔缩短，1 分钟内可测到「首次讲解」和
-//        「重复讲解」两种动作。测试通过后把 kSNTestMode 改回 NO 即为正式版。
+//        点「▶ 一键开播」后 10 秒进入开播 → 开播后 115 分钟（1小时55分）下播 →
+//        下播后 30 秒循环重开；开播后点一次讲解，之后每 30 分钟讲解一次。测试通过后把 kSNTestMode 改回 NO 即为正式版。
 //
 //  【正式版全套功能 v1229】：①~⑥ 全部功能始终启用，与 kSNTestMode 无关；
 //        ⑦ 迷路自愈：收紧「TikTok Shop/主页点+」误判，起步区打转超30秒自动强制退回主页重走。
@@ -202,17 +201,19 @@ static BOOL SNClassOverridesTouches(Class cls) {
 
 #pragma mark - 可调参数（真机调试主要改这里）
 
-// ===== 时间开关：YES=测试版快速时间（10秒开播/1分下播/30秒重开/讲解20秒），NO=正式版时间（3小时40~49分下播/1~3分重开/讲解30~60分）=====
+// ===== 时间开关：YES=测试版时间（10秒开播/115分下播/30秒重开/开播点一次讲解+之后每30分），NO=正式版时间（3小时40~49分下播/1~3分重开/讲解30~60分）=====
 // v1228：正式版全部功能（停止全部/低电量自动确定/点开播关面板/讲解未生效自动重试/兜底找<或X/重开软件回到99次）照常生效，
 //        仅把 kSNTestMode 设 YES 用测试版时间连测几十次；测稳定后把这一行改回 NO 即为正式版时间，其余无需改动。
+// v1231：系统级「电池电量不足」弹窗自动点「关闭」——用UIDevice电量跨档(20/10/5%)+点击被拦截双判定，
+//        直接向系统弹窗左「关闭」坐标发HID真触摸(OCR看不到系统window)；并删除「立即测识别」按钮。
 // v1230：迷路自愈加固——强制退回窗口一旦识别已回真首页即结束窗口、当场点+重走，不再空等12秒/白点左上角。
 // v1229：迷路自愈——收紧企业抽屉/主页点+误判，起步区打转超30秒强制退回主页重走（只点 X/< 一路杀回主页）。
 // v1227：点「讲解」后若 Lynx 偶发未接住（未变「取消讲解/展示中」），等 4 秒自动重试点，最多 5 次，避免干等超时放弃
 static BOOL kSNTestMode            = YES;
 static NSTimeInterval kSNOpenDelay       = 10.0;  // 测试版：点「一键开播」后延迟 10 秒进入开播
-static double kSNTestCloseMin      = 1.0;    // 测试版：开播后 1 分钟下播
+static double kSNTestCloseMin      = 115.0;  // 测试版：开播后 115 分钟（1小时55分）下播
 static NSTimeInterval kSNTestReopenSec   = 30.0;  // 测试版：下播后 30 秒循环重开
-static NSTimeInterval kSNTestExplainGap  = 20.0;  // 测试版：每 20 秒讲解一次（可测到首次+重复）
+static NSTimeInterval kSNTestExplainGap  = 1800.0; // 测试版：开播后点一次讲解，之后每 30 分钟（1800秒）讲解一次
 
 static NSTimeInterval kSNHeartbeat      = 1.0;    // 心跳：每秒刷新倒计时/判断到点，不 OCR
 static NSTimeInterval kSNViolationGap   = 900.0;  // 违规检测：每 15 分钟扫一次（只扫中间弹窗区）
@@ -247,6 +248,10 @@ static CGPoint const kSNPointBack     = {0.068, 0.09};  // 左上角 ＜（页�
 // 关播确认弹窗右下「立即结束 / จบตอนนี้」按钮的兜底坐标（仅 OCR 完全认不出时用）
 // 页面图鉴 1308 实测：立即结束 x=0.697 y=0.552（取消 x=0.294 y=0.552）
 static CGPoint const kSNPointEndNow   = {0.697, 0.552};
+// iOS 系统级「电池电量不足·还剩 20% 电量」弹窗的左「关闭」按钮（真机 2051 截图实测）。
+// 该弹窗属 SpringBoard 系统 window，不在 TikTok window 内，OCR 抓不到，只能靠坐标+HID真触摸点掉。
+// 弹窗居中：左「关闭」≈0.30,0.61；右「低电量模式」≈0.54,0.61。点「关闭」不改系统省电设置。
+static CGPoint const kSNPointSysLowClose = {0.30, 0.57};
 // 商品讲解：直播画面底部工具栏「购物袋」图标；点弹窗上方空白处收起商品面板
 // 真机截图：底部工具栏购物袋中心约 (0.58, 0.935)
 static CGPoint const kSNPointBag      = {0.58, 0.935};
@@ -388,6 +393,8 @@ static void SNWriteLog(NSString *line) {
 @property (nonatomic, strong) NSDate  *lastViolationScan; // 上次违规检测时刻（15 分钟一次）
 @property (nonatomic, strong) NSDate  *lastLowBatteryTime; // 上次处理电量低弹窗时刻（节流防连点）
 @property (nonatomic, strong) NSDate  *lastLowScanTime;    // 上次空闲低电量弹窗巡检时刻
+@property (nonatomic, assign) NSInteger lastBatteryBucket; // v1231：上次电量档位（20/10/5%，检测跨档弹出的系统低电量弹窗）
+@property (nonatomic, strong) NSDate  *lastSysLowCloseTime;// v1231：上次点系统低电量弹窗「关闭」时刻（节流）
 @property (nonatomic, assign) BOOL     scanning;         // 防重入：上一轮 OCR 没完不启动下一轮
 @property (nonatomic, weak)   UIWindow *hostWindow;       // 挂载浮层的主窗口（弱引用）
 @property (nonatomic, strong) UIButton *iconBtn;          // 收起态常驻倒计时浮条（显示距下次开播/下播倒计时，点开面板）
@@ -408,7 +415,7 @@ static void SNWriteLog(NSString *line) {
 // 商品讲解子流程：0=空闲, 1=待点购物袋, 2=待点序号1「取消讲解」(仅重复), 3=待点序号1「讲解」, 4=待点空白处收起
 @property (nonatomic, assign) NSInteger explainPhase;
 @property (nonatomic, assign) BOOL     explainFirstDone;   // 本轮直播首次讲解是否已完成（决定下次是否「重复讲解」）
-@property (nonatomic, strong) NSDate  *nextExplainDate;    // 下一次讲解时刻（开播后马上，之后每小时/测试版20秒）
+@property (nonatomic, strong) NSDate  *nextExplainDate;    // 下一次讲解时刻（开播 6 秒后首次，之后每 30 分钟/正式版 30~60 分）
 @property (nonatomic, strong) NSDate  *explainEnterTime;   // 当前讲解步骤进入时刻（超时保护）
 @property (nonatomic, assign) NSInteger explainRetry;      // v1227：点「讲解」未生效时的重试次数
 @property (nonatomic, strong) NSDate  *explainLastStartTap; // v1227：上次点「讲解」的时刻（用于延迟重试）
@@ -422,7 +429,6 @@ static void SNWriteLog(NSString *line) {
 @property (nonatomic, strong) UIButton *stopBtn;           // 「■ 停止全部」：按完全部功能立即停止
 @property (nonatomic, assign) BOOL     stoppedByUser;       // 用户点了停止：心跳/定时/讲解/循环全部停机
 @property (nonatomic, strong) UIButton *reenableBtn;       // 熔断后重新启用
-@property (nonatomic, strong) UIButton *testBtn;           // 手动「立即测识别」
 @property (nonatomic, strong) UIButton *logBtn;            // 面板「查看日志」按钮
 @property (nonatomic, strong) UIView   *logPanel;          // 日志查看窗口（可滚动）
 @property (nonatomic, strong) UITextView *logTextView;     // 日志文本
@@ -457,6 +463,7 @@ static void SNWriteLog(NSString *line) {
 - (void)spyLogTouch:(UITouch *)t phase:(UITouchPhase)ph afterEvent:(BOOL)after;
 - (NSInteger)snDetectStage:(NSString *)joined items:(NSArray<NSDictionary *> *)items;
 - (BOOL)hasGoodsOnPickPanel:(NSArray<NSDictionary *> *)items joined:(NSString *)joined;
+- (BOOL)snDismissSystemLowBatteryIfNeeded;
 @end
 
 @implementation SNAutomationEngine
@@ -499,7 +506,7 @@ static void SNWriteLog(NSString *line) {
                                                userInfo:nil repeats:YES];
     NSInteger dylibCnt = SNSimnoteDylibCount();
     BOOL hidOK = SNInitHIDSymbols();
-    SNWriteLog([NSString stringWithFormat:@"【v1230 正式版全套功能·当前用测试版时间连测】HID真实触摸+讲解未生效自动重试+迷路强制退回主页(回到首页即点+重走)+停止全部+低电量弹窗自动确定 全部已启用；时间：10 秒开播 / 1 分钟下播 / 下播后 30 秒循环重开 / 讲解每 20 秒 / 每 15 分钟查违规，共 %ld 次，点「一键开播」开始(自动关面板)——测稳定后把 kSNTestMode 改回 NO 即切正式版时间%@",
+    SNWriteLog([NSString stringWithFormat:@"【v1231 正式版全套功能·当前用测试版时间连测】HID真实触摸+讲解未生效自动重试+迷路强制退回主页(回到首页即点+重走)+系统级电量不足弹窗自动点关闭+停止全部 全部已启用；时间：10 秒开播 / 115 分钟(1小时55分)下播 / 下播后 30 秒循环重开 / 开播点一次讲解+之后每 30 分钟讲解 / 每 15 分钟查违规，共 %ld 次，点「一键开播」开始(自动关面板)——测稳定后把 kSNTestMode 改回 NO 即切正式版时间%@",
                 (long)self.loopLeft, self.fused ? @"（当前已熔断）" : @""]);
     SNWriteLog(hidOK
         ? @"【HID真实触摸通道就绪】点击改用系统级 IOHIDEvent，iOS 自行生成真实 UITouch，可过 Lynx 底层校验；每步点击会打「HID真实触摸已发」"
@@ -561,7 +568,7 @@ static void SNWriteLog(NSString *line) {
     // 左上角标题（带版本号水印，方便肉眼确认装的是不是最新版）
     UILabel *title = [[UILabel alloc] init];
     title.tag = 100;
-    title.text = @"一键开播 · 定时下播  v1230（正式功能·测试时间）";
+    title.text = @"一键开播 · 定时下播  v1231（正式功能·测试时间）";
     title.font = [UIFont boldSystemFontOfSize:14];
     title.textColor = [UIColor colorWithRed:0.35 green:0.38 blue:0.44 alpha:1];
     [panel addSubview:title];
@@ -746,17 +753,6 @@ static void SNWriteLog(NSString *line) {
     [panel addSubview:step];
     self.stepLabel = step;
 
-    // 「立即测识别」按钮：点一下当场抓当前屏幕认一次中文，3 秒看结果，不用等定时/真下播
-    UIButton *test = [UIButton buttonWithType:UIButtonTypeCustom];
-    test.backgroundColor = [UIColor colorWithRed:0.86 green:0.91 blue:0.99 alpha:1];
-    test.layer.cornerRadius = 10;
-    [test setTitle:@"立即测识别（点一下看认出什么字）" forState:UIControlStateNormal];
-    [test setTitleColor:[UIColor colorWithRed:0.16 green:0.36 blue:0.72 alpha:1] forState:UIControlStateNormal];
-    test.titleLabel.font = [UIFont boldSystemFontOfSize:12];
-    [test addTarget:self action:@selector(testRecognizeNow) forControlEvents:UIControlEventTouchUpInside];
-    [panel addSubview:test];
-    self.testBtn = test;
-
     // 「查看日志」按钮：点开可滚动窗口，实时显示程序每一步做了什么（识别/规则/点击/卡住自愈）
     UIButton *logBtn = [UIButton buttonWithType:UIButtonTypeCustom];
     logBtn.backgroundColor = [UIColor colorWithRed:0.99 green:0.93 blue:0.82 alpha:1];
@@ -813,9 +809,9 @@ static void SNWriteLog(NSString *line) {
     // 常驻倒计时浮条：右侧靠上，宽高由 refreshMiniBar 按文字自适应
     self.iconBtn.frame = CGRectMake(w - 146, h * 0.22, 134, 28);
 
-    // 面板：居中，宽 w-40，高 668（容纳下播时间/重开等待/循环次数三行 + 开播/停止按钮 + 采集开关 + 诊断 + 日志入口）
+    // 面板：居中，宽 w-40，高 630（容纳下播时间/重开等待/循环次数三行 + 开播/停止按钮 + 采集开关 + 诊断 + 日志入口）
     CGFloat pw = w - 40;
-    CGFloat ph = 668;
+    CGFloat ph = 630;
     self.panel.frame = CGRectMake(20, (h - ph) * 0.28, pw, ph);
 
     [self.panel viewWithTag:100].frame = CGRectMake(18, 16, 240, 24);       // 标题
@@ -847,13 +843,12 @@ static void SNWriteLog(NSString *line) {
     self.saveBtn.frame = CGRectMake(16, 340, pw - 32, 48);    // ▶ 一键开播
     self.reenableBtn.frame = CGRectMake(16, 340, pw - 32, 48);
     self.stopBtn.frame = CGRectMake(16, 394, pw - 32, 44);    // ■ 停止全部
-    self.testBtn.frame = CGRectMake(16, 444, pw - 32, 32);
-    self.logBtn.frame = CGRectMake(16, 482, pw - 32, 32);
+    self.logBtn.frame = CGRectMake(16, 444, pw - 32, 32);
     CGFloat halfW = (pw - 32 - 8) / 2.0;   // 采集/透视两个开关并排
-    self.collectBtn.frame = CGRectMake(16, 520, halfW, 32);
-    self.spyBtn.frame = CGRectMake(16 + halfW + 8, 520, halfW, 32);
-    self.stepLabel.frame = CGRectMake(16, 558, pw - 32, 20);
-    self.diagLabel.frame = CGRectMake(16, 580, pw - 32, 76);
+    self.collectBtn.frame = CGRectMake(16, 482, halfW, 32);
+    self.spyBtn.frame = CGRectMake(16 + halfW + 8, 482, halfW, 32);
+    self.stepLabel.frame = CGRectMake(16, 520, pw - 32, 20);
+    self.diagLabel.frame = CGRectMake(16, 542, pw - 32, 76);
 
     // 日志窗口：占屏中央大部分，可上下滚动，带「刷新 / 导出 / 清空 / 关闭」
     CGFloat lw = w - 30;
@@ -1383,8 +1378,8 @@ static void SNWriteLog(NSString *line) {
     // 用户不用发日志、看一眼右上角就能确认是否只剩 1 份新版在运行。
     NSInteger dc = SNSimnoteDylibCount();
     NSString *prefix = dc > 1
-        ? [NSString stringWithFormat:@"⚠%ld份 v1230 ", (long)dc]
-        : @"v1230 ";
+        ? [NSString stringWithFormat:@"⚠%ld份 v1231 ", (long)dc]
+        : @"v1231 ";
     NSString *txt = [prefix stringByAppendingString:[self miniStatusText]];
     if (![txt isEqualToString:[self.iconBtn titleForState:UIControlStateNormal]]) {
         [self.iconBtn setTitle:txt forState:UIControlStateNormal];
@@ -1502,34 +1497,6 @@ static void SNWriteLog(NSString *line) {
     SNWriteLog(@"【■ 已手动停止全部功能】定时/循环/开播/下播/讲解/违规检测/采集/透视已全部停机，点「▶ 一键开播」重新开始");
     [self refreshPanelInfo];
     [self refreshMiniBar];
-}
-
-// 用户点「立即测识别」：当场抓当前屏幕 OCR 一次，把认出的中文写进诊断行
-- (void)testRecognizeNow {
-    [self dismissKeyboard];
-    // 面板保持打开，captureScreenOnMain 抓屏时会自动隐藏浮层，抓的是面板背后的真实界面；
-    // 识别完直接刷新诊断行，用户当场就能看到认出的中文，不用反复点小图标。
-    self.lastOcrText = @"(正在识别当前屏幕…)";
-    [self refreshPanelInfo];
-    UIImage *img = [self captureScreenOnMain];
-    if (!img) {
-        self.lastOcrText = @"(抓屏失败)";
-        [self refreshPanelInfo];
-        return;
-    }
-    __weak typeof(self) weakSelf = self;
-    dispatch_async(dispatch_get_global_queue(DISPATCH_QUEUE_PRIORITY_DEFAULT, 0), ^{
-        [weakSelf ocrImage:img centerOnly:NO completion:^(NSArray<NSDictionary *> *items) {
-            dispatch_async(dispatch_get_main_queue(), ^{
-                NSMutableArray *texts = [NSMutableArray array];
-                for (NSDictionary *i in items) [texts addObject:i[@"text"]];
-                NSString *joined = texts.count ? [texts componentsJoinedByString:@" | "] : @"(没认出任何文字)";
-                weakSelf.lastOcrText = joined;
-                SNWriteLog([@"【手动测识别】" stringByAppendingString:joined]);
-                [weakSelf refreshPanelInfo];
-            });
-        }];
-    });
 }
 
 // 点「▶ 一键开播」：保存设置（下播小时/分、重开等待、循环次数），清除熔断，启动自适应开播
@@ -1955,6 +1922,13 @@ static void SNWriteLog(NSString *line) {
                         (long)self.sameRuleTapCount]);
             return;
         }
+        // v1231：连点页面不变 + 电量≤20% → 极可能是系统级「电池电量不足」弹窗挡住触摸
+        // （OCR 看不到系统弹窗），先点弹窗「关闭」放行，而不是白换策略/迷路打转。
+        if (samePage && self.sameRuleTapCount >= 2 && [self snDismissSystemLowBatteryIfNeeded]) {
+            self.sameRuleTapCount = 0;
+            self.lastTapOcrText = nil;
+            return;
+        }
         if (samePage && self.sameRuleTapCount >= 2) {
             self.tapStrategy = SNNextTapStrategy(self.tapStrategy);
             SNWriteLog([NSString stringWithFormat:@"「%@」连续%ld次点击页面未变，自动切换点击策略→策略%ld",
@@ -2054,9 +2028,9 @@ static void SNWriteLog(NSString *line) {
     SNWriteLog(@"一键开播：启动自适应开播（按屏幕文字自动加产品并开播）");
 }
 
-#pragma mark - 商品讲解（开播后马上一次，之后每小时一次；首次点「讲解」，重复先点「取消讲解」再点「讲解」）
+#pragma mark - 商品讲解（开播 6 秒后点一次，之后每 30 分钟一次；首次点「讲解」，重复先点「取消讲解」再点「讲解」）
 
-// 讲解重复间隔（正式版每次随机 30~60 分钟，测试版 20 秒便于一次直播内测到两种动作）
+// 讲解重复间隔（开播 6 秒后先点一次首次讲解；之后正式版每次随机 30~60 分钟，测试版固定 30 分钟）
 - (NSTimeInterval)explainGap {
     return kSNTestMode ? kSNTestExplainGap : SNRandRange(kSNExplainGapLo, kSNExplainGapHi);
 }
@@ -2674,6 +2648,26 @@ static void SNWriteLog(NSString *line) {
     // 熔断或用户点「■ 停止全部」：只刷浮条，绝不 OCR、绝不点任何东西
     if (self.fused || self.stoppedByUser) return;
 
+    // v1231：系统级「电池电量不足」弹窗探测（纯读电量，不 OCR，开销极低）。
+    // 电量跌破 20/10/5% 档位时 iOS 必弹系统弹窗，它模态挡住所有触摸会导致卡屏；
+    // 首次运行只记录档位不点，之后每次跨档下降延迟 1.2 秒点弹窗左「关闭」。
+    UIDevice *snDev = [UIDevice currentDevice];
+    snDev.batteryMonitoringEnabled = YES;
+    float snLvl = snDev.batteryLevel;
+    if (snLvl >= 0) {
+        NSInteger bucket = snLvl <= 0.05 ? 1 : (snLvl <= 0.10 ? 2 : (snLvl <= 0.20 ? 3 : 4));
+        NSInteger prev = self.lastBatteryBucket;
+        self.lastBatteryBucket = bucket;
+        if (prev > 0 && bucket < prev && bucket <= 3) {
+            SNWriteLog([NSString stringWithFormat:@"【系统电量不足弹窗】电量跌至%.0f%%（跨档），1.2秒后自动点系统弹窗「关闭」防卡屏", snLvl * 100]);
+            __weak typeof(self) ws = self;
+            dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(1.2 * NSEC_PER_SEC)),
+                           dispatch_get_main_queue(), ^{
+                [ws snDismissSystemLowBatteryIfNeeded];
+            });
+        }
+    }
+
     // 测试版：点「一键开播」后延迟到点，启动自适应开播
     if (self.pendingOpenDate && [[NSDate date] timeIntervalSinceDate:self.pendingOpenDate] >= 0) {
         self.pendingOpenDate = nil;
@@ -2806,6 +2800,33 @@ static void SNWriteLog(NSString *line) {
     SNWriteLog([NSString stringWithFormat:@"【%@】已开播并停手：%.0f 分钟后自动下播（循环剩 %ld 次）；%.0f 秒后首次商品讲解",
                 reason, self.nextCloseMin, (long)self.loopLeft, kSNExplainDelay]);
     [self refreshPanelInfo];
+}
+
+// v1231：iOS 系统级「电池电量不足」弹窗（SpringBoard 弹出，还剩 20% 电量，按钮「关闭/低电量模式」）
+// 不在 TikTok 的 window 里，抓屏只画 TikTok window，OCR 永远看不到它，纯词表识别对它无效。
+// 它模态拦截所有触摸，导致 HID 真触摸全被吃掉、页面点不动、连点未变→迷路打转→卡死。
+// 解决：用系统电量 API 检测「电量跌破 20/10/5% 档位」或「点击被拦截期间电量≤20%且未充电」，
+// 直接向弹窗左「关闭」按钮坐标发 HID 真触摸关掉它（不改系统省电模式、不影响直播）。
+// 返回 YES 表示本次已点「关闭」，调用方应跳过本轮其它点击并稍等弹窗消失。
+- (BOOL)snDismissSystemLowBatteryIfNeeded {
+    UIDevice *dev = [UIDevice currentDevice];
+    dev.batteryMonitoringEnabled = YES;
+    float level = dev.batteryLevel;   // -1 = 无法获取（如模拟器/充电态未知）
+    UIDeviceBatteryState st = dev.batteryState;
+    if (level < 0 || level > 0.21) return NO;
+    // 正在充电时系统不会弹「电量不足」，避免误点正常页面
+    if (st == UIDeviceBatteryStateCharging || st == UIDeviceBatteryStateFull) return NO;
+    // 节流：距上次点「关闭」不足 6 秒不再点，防止连点误触
+    if (self.lastSysLowCloseTime &&
+        [[NSDate date] timeIntervalSinceDate:self.lastSysLowCloseTime] < 6.0) return NO;
+    self.lastSysLowCloseTime = [NSDate date];
+    CGSize ws = [self baseWindow].bounds.size;
+    CGPoint p = CGPointMake(kSNPointSysLowClose.x * ws.width, kSNPointSysLowClose.y * ws.height);
+    [self tapAtPoint:p];
+    [self markTap];
+    SNWriteLog([NSString stringWithFormat:@"【系统电量不足弹窗】电量%.0f%%，弹窗属系统层遮挡触摸，自动点左「关闭」(%.0f,%.0f)避免卡屏（不改低电量模式）",
+                level * 100, p.x, p.y]);
+    return YES;
 }
 
 - (void)handleItems:(NSArray<NSDictionary *> *)items text:(NSString *)joined size:(CGSize)size {
