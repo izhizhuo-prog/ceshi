@@ -204,6 +204,10 @@ static BOOL SNClassOverridesTouches(Class cls) {
 // ===== 时间开关：YES=测试版时间（10秒开播/115分下播/30秒重开/开播点一次讲解+之后每30分），NO=正式版时间（3小时40~49分下播/1~3分重开/讲解30~60分）=====
 // v1228：正式版全部功能（停止全部/低电量自动确定/点开播关面板/讲解未生效自动重试/兜底找<或X/重开软件回到99次）照常生效，
 //        仅把 kSNTestMode 设 YES 用测试版时间连测几十次；测稳定后把这一行改回 NO 即为正式版时间，其余无需改动。
+// v1232：①违规词表补全「限流/封禁/被停用/重制内容/预录制/抄袭内容/直播营收准则/处罚」——
+//        修 2241/2252「送礼物功能被封禁，且直播被限流」弹窗 46 秒无反应、不自动下播；
+//        ②「点企业/商店」改按 OCR 动态定位「商店/企业」按钮坐标（y 会在 0.551~0.632 间漂移），
+//        修 22:50~22:51 写死 (0.86,0.55) 连点 9 次点空、商店点不到。
 // v1231：系统级「电池电量不足」弹窗自动点「关闭」——用UIDevice电量跨档(20/10/5%)+点击被拦截双判定，
 //        直接向系统弹窗左「关闭」坐标发HID真触摸(OCR看不到系统window)；并删除「立即测识别」按钮。
 // v1230：迷路自愈加固——强制退回窗口一旦识别已回真首页即结束窗口、当场点+重走，不再空等12秒/白点左上角。
@@ -258,10 +262,17 @@ static CGPoint const kSNPointBag      = {0.58, 0.935};
 static CGPoint const kSNPointOutside  = {0.30, 0.22};
 
 // 违规关键词（出现即熔断）—— 中/英/泰三语
+// v1232：补全「限流/封禁/送礼物功能被封禁/被停用/重制内容/预录制/抄袭内容」等处罚弹窗，
+//        2241/2252 日志证实：22:38:03 起 TikTok 弹「送礼物功能被封禁，且直播被限流」
+//        因缺词等了 46 秒无动作，直到 22:38:52 弹「直播视频违规」才下播。
+//        注意：绝不加「社区自律公约/社区准则」类泛词，开播欢迎语里有「请务必遵守《社区自律公约》」会误熔断。
 static NSArray<NSString *> *SNViolationWords(void) {
     return @[@"การละเมิด", @"ถูกยกเลิก", @"แนวทางปฏิบัติ",
              @"违规", @"违反", @"已被取消", @"直播已结束", @"社区准则", @"政策",
-             @"violation", @"policy", @"violated", @"canceled", @"cancelled"];
+             @"限流", @"封禁", @"被停用", @"重制内容", @"预录制", @"预先录制", @"抄袭内容",
+             @"直播营收准则", @"处罚", @"已被封禁", @"功能被封禁",
+             @"violation", @"policy", @"violated", @"canceled", @"cancelled",
+             @"restricted", @"banned", @"suspended"];
 }
 // 「已被取消」类（点确定后系统已自动下播，不用再点下播）—— 中/英/泰三语
 static NSArray<NSString *> *SNCancelledWords(void) {
@@ -506,7 +517,7 @@ static void SNWriteLog(NSString *line) {
                                                userInfo:nil repeats:YES];
     NSInteger dylibCnt = SNSimnoteDylibCount();
     BOOL hidOK = SNInitHIDSymbols();
-    SNWriteLog([NSString stringWithFormat:@"【v1231 正式版全套功能·当前用测试版时间连测】HID真实触摸+讲解未生效自动重试+迷路强制退回主页(回到首页即点+重走)+系统级电量不足弹窗自动点关闭+停止全部 全部已启用；时间：10 秒开播 / 115 分钟(1小时55分)下播 / 下播后 30 秒循环重开 / 开播点一次讲解+之后每 30 分钟讲解 / 每 15 分钟查违规，共 %ld 次，点「一键开播」开始(自动关面板)——测稳定后把 kSNTestMode 改回 NO 即切正式版时间%@",
+    SNWriteLog([NSString stringWithFormat:@"【v1232 正式版全套功能·当前用测试版时间连测】HID真实触摸+讲解未生效自动重试+迷路强制退回主页(回到首页即点+重走)+系统级电量不足弹窗自动点关闭+停止全部 全部已启用；时间：10 秒开播 / 115 分钟(1小时55分)下播 / 下播后 30 秒循环重开 / 开播点一次讲解+之后每 30 分钟讲解 / 每 15 分钟查违规，共 %ld 次，点「一键开播」开始(自动关面板)——测稳定后把 kSNTestMode 改回 NO 即切正式版时间%@",
                 (long)self.loopLeft, self.fused ? @"（当前已熔断）" : @""]);
     SNWriteLog(hidOK
         ? @"【HID真实触摸通道就绪】点击改用系统级 IOHIDEvent，iOS 自行生成真实 UITouch，可过 Lynx 底层校验；每步点击会打「HID真实触摸已发」"
@@ -568,7 +579,7 @@ static void SNWriteLog(NSString *line) {
     // 左上角标题（带版本号水印，方便肉眼确认装的是不是最新版）
     UILabel *title = [[UILabel alloc] init];
     title.tag = 100;
-    title.text = @"一键开播 · 定时下播  v1231（正式功能·测试时间）";
+    title.text = @"一键开播 · 定时下播  v1232（正式功能·测试时间）";
     title.font = [UIFont boldSystemFontOfSize:14];
     title.textColor = [UIColor colorWithRed:0.35 green:0.38 blue:0.44 alpha:1];
     [panel addSubview:title];
@@ -1378,8 +1389,8 @@ static void SNWriteLog(NSString *line) {
     // 用户不用发日志、看一眼右上角就能确认是否只剩 1 份新版在运行。
     NSInteger dc = SNSimnoteDylibCount();
     NSString *prefix = dc > 1
-        ? [NSString stringWithFormat:@"⚠%ld份 v1231 ", (long)dc]
-        : @"v1231 ";
+        ? [NSString stringWithFormat:@"⚠%ld份 v1232 ", (long)dc]
+        : @"v1232 ";
     NSString *txt = [prefix stringByAppendingString:[self miniStatusText]];
     if (![txt isEqualToString:[self.iconBtn titleForState:UIControlStateNormal]]) {
         [self.iconBtn setTitle:txt forState:UIControlStateNormal];
@@ -1642,18 +1653,20 @@ static void SNWriteLog(NSString *line) {
                             @"收件箱", @"最近项目", @"照片", @"实况"],
            @"tapKeyword": @[@"TikTok Shop"] },
 
-        // 6) 开播准备页 → 点「企业」（图2/图4 图标区第二行最右「企业」）
-        // 真机截图：此页有「企业」和「开启直播」，但「开启直播」不含「开播」二字，
-        // 之前 all=YES 三词全中导致永远点不了企业。改为命中「企业」即可，
-        // 并排除企业抽屉页(含 TikTok Shop/添加游戏)避免点抽屉标题。
-        // 真机 OCR 常把「企业」拆成单字「企」「业」或整词漏认，故按实测坐标 (0.86,0.55) 直接点，
-        // 不依赖「企业」二字；when 用开播准备页的稳定特征词（翻转/美颜/特效/添加标题/直播目标等），
-        // 只要认出这一页就点企业，排除企业抽屉页与已加商品状态。
+        // 6) 开播准备页 → 点「商店 / 企业」（图2/图4 图标区第二行最右，进入企业抽屉选 TikTok Shop）
+        // v1232：2252 图鉴证实「商店」按钮 y 会随布局在 0.551 与 0.632 之间漂移
+        //        （页面#10~#17 商店 y=0.632，页面#18/#19 商店 y=0.551），
+        //        旧版写死 (0.86,0.55) 导致 22:50~22:51 连点 9 次全点空、商店点不到。
+        //        改为 tapKeyword 按 OCR 动态命中「商店/企业」按钮坐标（限制在右侧图标区 minY 0.45~0.72），
+        //        OCR 没认出时才回退固定兜底点 (0.86,0.60)（0.55 与 0.632 的中点）。
+        //        when 用开播准备页的稳定特征词（翻转/美颜/特效/添加标题/直播目标等），
+        //        排除企业抽屉页(TikTok Shop/添加游戏)、主首页(商城/推荐/首页)与已加商品状态。
         @{ @"name": @"点企业", @"tag": @"enterprise", @"cooldown": @6,
            @"when": @[@"企业", @"企", @"合作伙伴", @"翻转", @"美颜", @"特效", @"添加标题", @"直播目标", @"LIVE Manager"],
-           @"forbidWhen": @[@"TikTok Shop", @"添加游戏"],
+           @"forbidWhen": @[@"TikTok Shop", @"添加游戏", @"商城", @"推荐", @"收件箱", @"你的商店"],
            @"forbidFlag": @"goodsAdded",
-           @"tapPoint": [NSValue valueWithCGPoint:CGPointMake(0.86, 0.55)] },
+           @"tapKeyword": @[@"商店", @"企业"], @"tapX": @0.5, @"minY": @0.45, @"maxY": @0.72,
+           @"tapPoint": [NSValue valueWithCGPoint:CGPointMake(0.86, 0.60)] },
 
         // 7) 「选择直播商品 / 一口价」页：商品卡没序号 1 2 3 4 = 没添加成功 → 点「添加商品」(含重新添加)
         @{ @"name": @"无商品→点添加商品", @"tag": @"choose_add", @"cooldown": @6,
