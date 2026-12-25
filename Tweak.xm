@@ -480,7 +480,7 @@ static void SNWriteLog(NSString *line) {
                                                userInfo:nil repeats:YES];
     NSInteger dylibCnt = SNSimnoteDylibCount();
     BOOL hidOK = SNInitHIDSymbols();
-    SNWriteLog([NSString stringWithFormat:@"【v1224 新版·底层IOHIDEvent真实触摸注入·修复实例方法自检】启动：默认 %.0f 分钟后下播、下播后 1~5 分随机循环开播、共 %ld 次，点「一键开播」开始%@",
+    SNWriteLog([NSString stringWithFormat:@"【v1225 新版·HID真实触摸已打通+修复商品误判回退】启动：默认 %.0f 分钟后下播、下播后 1~5 分随机循环开播、共 %ld 次，点「一键开播」开始%@",
                 [self defaultCloseTotalMin], (long)self.loopLeft, self.fused ? @"（当前已熔断）" : @""]);
     SNWriteLog(hidOK
         ? @"【HID真实触摸通道就绪】点击改用系统级 IOHIDEvent，iOS 自行生成真实 UITouch，可过 Lynx 底层校验；每步点击会打「HID真实触摸已发」"
@@ -542,7 +542,7 @@ static void SNWriteLog(NSString *line) {
     // 左上角标题（带版本号水印，方便肉眼确认装的是不是最新版）
     UILabel *title = [[UILabel alloc] init];
     title.tag = 100;
-    title.text = @"一键开播 · 定时下播  v1224";
+    title.text = @"一键开播 · 定时下播  v1225";
     title.font = [UIFont boldSystemFontOfSize:14];
     title.textColor = [UIColor colorWithRed:0.35 green:0.38 blue:0.44 alpha:1];
     [panel addSubview:title];
@@ -1339,8 +1339,8 @@ static void SNWriteLog(NSString *line) {
     // 用户不用发日志、看一眼右上角就能确认是否只剩 1 份新版在运行。
     NSInteger dc = SNSimnoteDylibCount();
     NSString *prefix = dc > 1
-        ? [NSString stringWithFormat:@"⚠%ld份 v1224 ", (long)dc]
-        : @"v1224 ";
+        ? [NSString stringWithFormat:@"⚠%ld份 v1225 ", (long)dc]
+        : @"v1225 ";
     NSString *txt = [prefix stringByAppendingString:[self miniStatusText]];
     if (![txt isEqualToString:[self.iconBtn titleForState:UIControlStateNormal]]) {
         [self.iconBtn setTitle:txt forState:UIControlStateNormal];
@@ -1654,10 +1654,14 @@ static void SNWriteLog(NSString *line) {
            @"requireFlag": @"didAddGoods",
            @"tapPoint": pBack },
 
-        // 12) 商品半屏「完成」：检测到商品序号，或已确认加好商品(didAddGoods) → 点「完成」
+        // 12) 商品半屏「完成」：必须真正走完「全部添加→结果页确认」(didAddGoods=YES) 才点，
+        //     v1225 修复：改为 requireFlag=didAddGoods，去掉 requireSerial（孤立的商品价格/数字会被
+        //     误当成商品序号），并 forbidWhen 明确排除「0/150 已添加到直播」（0 件=还没加）。
+        //     1546 日志就是在这里误点「完成」把「直播商品集」页打退回「选择直播商品」页的。
         @{ @"name": @"确认有商品→点完成", @"tag": @"goods_done", @"cooldown": @6,
            @"when": @[@"完成", @"选择直播商品", @"一口价"],
-           @"requireSerial": @YES,
+           @"forbidWhen": @[@"0/150", @"0 / 150", @"选择直播商品", @"通过一口价发品"],
+           @"requireFlag": @"didAddGoods",
            @"tapKeyword": @[@"完成"], @"minY": @0.80,
            @"flagSet": @"goodsAdded" },
 
@@ -1872,9 +1876,10 @@ static void SNWriteLog(NSString *line) {
         // 否则商品还没加就会提前点开播（此前日志里就是这个原因反复点空）。
         // 商品加好后绝不能再触发「全部添加/添加商品/直播商品集」（会掉回死循环），
         // 此时只智能找「完成」收敛到开播。
+        // v1225：商品没加好时绝不在智能寻点里点「完成」，否则会把「直播商品集(0/150)」页打退回上一页
         NSArray *smartWords = self.didAddGoods
             ? @[@"完成"]
-            : @[@"全部添加", @"添加商品", @"直播商品集", @"TikTok Shop", @"完成"];
+            : @[@"全部添加", @"添加商品", @"直播商品集", @"TikTok Shop"];
         for (NSString *kw in smartWords) {
             CGPoint sp;
             if ([self items:items hitKeyword:@[kw] size:size tapX:0.5 minY:0.10 maxY:0.98 point:&sp]) {
@@ -2419,20 +2424,30 @@ static void SNWriteLog(NSString *line) {
 // 而是价格 +「已售出 N 件」。旧版只认序号 1 2 3 4，导致把已加商品的页当成没商品，
 // 疯狂重复点「＋添加商品」陷入死循环。用「价格/已售出」+「本页特征词」准确识别。
 - (BOOL)hasGoodsOnPickPanel:(NSArray<NSDictionary *> *)items joined:(NSString *)joined {
-    BOOL onPickPanel = [self text:joined containsAny:@[@"一口价", @"商品 脚本", @"选择直播商品",
+    // v1225 关键修复：以下两类「还没加商品」的页面绝不能判为已加好——
+    // ①「选择直播商品 / 通过一口价发品」= 选发品方式页，商品还没添加；
+    // ②「0/150 已添加到直播」= 明确 0 件。
+    // 1546 日志根因：15:45:51 明明在「选择直播商品|一口价 直播拍卖|通过一口价发品|添加商品」
+    // 页（0 件），却因本函数把「一口价」误认作已加好页，提前把 didAddGoods 锁 YES，
+    // 导致「点添加商品/点直播商品集/选圆圈/全部添加」全被禁，反而放行「点完成」把页面打退回上一页。
+    if ([self text:joined containsAny:@[@"选择直播商品", @"通过一口价发品",
+                                        @"0/150", @"0 / 150", @"0/150已添加到直播"]]) return NO;
+    BOOL onPickPanel = [self text:joined containsAny:@[@"一口价", @"商品 脚本",
                                                        @"团购", @"公告板", @"含商品推介的直播",
                                                        @"直播拍卖"]];
     if (!onPickPanel) return NO;
+    // 必须真有「已售出 N 件」或明确价格，才算已加好商品（不再仅凭页面特征词就下结论）
+    BOOL hasSold = [joined containsString:@"已售出"];
+    BOOL hasPrice = NO;
     for (NSDictionary *item in items) {
         NSString *t = item[@"text"] ?: @"";
         if ([t containsString:@"已售出"] || [t containsString:@"＄"] ||
             [t containsString:@"$"] || [t containsString:@"￥"]) {
-            return YES;
+            hasPrice = YES;
+            break;
         }
     }
-    // 兜底：整串识别里出现「已售出N件」
-    if ([joined containsString:@"已售出"]) return YES;
-    return NO;
+    return hasSold || hasPrice;
 }
 
 - (BOOL)canTap {
