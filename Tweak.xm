@@ -93,7 +93,8 @@ static CGPoint const kSNPointCloseX   = {0.068, 0.09};  // 总结页左上角 X�
 static CGPoint const kSNPointPlus     = {0.50, 0.945};  // 主页底部中间 +（实测命中 AWETabBarPlusButton，勿改）
 static CGPoint const kSNPointBack     = {0.068, 0.09};  // 左上角 ＜（页面图鉴实测 0.068,0.083）
 // 关播确认弹窗右下「立即结束 / จบตอนนี้」按钮的兜底坐标（仅 OCR 完全认不出时用）
-static CGPoint const kSNPointEndNow   = {0.70, 0.59};
+// 页面图鉴 1308 实测：立即结束 x=0.697 y=0.552（取消 x=0.294 y=0.552）
+static CGPoint const kSNPointEndNow   = {0.697, 0.552};
 // 商品讲解：直播画面底部工具栏「购物袋」图标；点弹窗上方空白处收起商品面板
 // 真机截图：底部工具栏购物袋中心约 (0.58, 0.935)
 static CGPoint const kSNPointBag      = {0.58, 0.935};
@@ -229,7 +230,7 @@ static void SNWriteLog(NSString *line) {
 @property (nonatomic, strong) NSDate  *lastViolationScan; // 上次违规检测时刻（15 分钟一次）
 @property (nonatomic, assign) BOOL     scanning;         // 防重入：上一轮 OCR 没完不启动下一轮
 @property (nonatomic, weak)   UIWindow *hostWindow;       // 挂载浮层的主窗口（弱引用）
-@property (nonatomic, strong) UIButton *iconBtn;          // 收起态小圆图标（尺寸刚好 36x36）
+@property (nonatomic, strong) UIButton *iconBtn;          // 收起态常驻倒计时浮条（显示距下次开播/下播倒计时，点开面板）
 @property (nonatomic, strong) UIView   *panel;            // 展开态精致面板
 @property (nonatomic, strong) UILabel  *statusLabel;      // 面板里的倒计时/状态
 @property (nonatomic, strong) UILabel  *stepLabel;        // 面板里的执行进度
@@ -326,7 +327,7 @@ static void SNWriteLog(NSString *line) {
     self.timer = [NSTimer scheduledTimerWithTimeInterval:kSNHeartbeat
                                                  target:self selector:@selector(scanOnce)
                                                userInfo:nil repeats:YES];
-    SNWriteLog([NSString stringWithFormat:@"【v1216 新版·复位手势+驱动LynxTouchHandler选中圆圈】启动：默认 %.0f 分钟后下播、下播后 1~5 分随机循环开播、共 %ld 次，点「一键开播」开始%@",
+    SNWriteLog([NSString stringWithFormat:@"【v1218 新版·常驻倒计时浮条】启动：默认 %.0f 分钟后下播、下播后 1~5 分随机循环开播、共 %ld 次，点「一键开播」开始%@",
                 [self defaultCloseTotalMin], (long)self.loopLeft, self.fused ? @"（当前已熔断）" : @""]);
 }
 
@@ -351,14 +352,14 @@ static void SNWriteLog(NSString *line) {
 - (void)buildOverlayUIInWindow:(UIWindow *)win {
     // 只创建「尺寸刚好」的小 view，不覆盖全屏、不做自定义 hitTest，
     // 其余屏幕区域天然是 TikTok 原生界面，绝不吃触摸
-    // ---- 收起态：右上角小圆图标 36x36 ----
+    // ---- 收起态：右上角常驻倒计时胶囊（一眼看到程序在跑、距下次开播/下播还有多久）----
     UIButton *icon = [UIButton buttonWithType:UIButtonTypeCustom];
-    icon.backgroundColor = [[UIColor blackColor] colorWithAlphaComponent:0.45];
-    icon.layer.cornerRadius = 18;
+    icon.backgroundColor = [[UIColor blackColor] colorWithAlphaComponent:0.58];
+    icon.layer.cornerRadius = 14;
     icon.layer.borderWidth = 1;
-    icon.layer.borderColor = [UIColor colorWithWhite:1 alpha:0.5].CGColor;
-    icon.titleLabel.font = [UIFont boldSystemFontOfSize:12];
-    [icon setTitle:@"SN" forState:UIControlStateNormal];
+    icon.layer.borderColor = [UIColor colorWithWhite:1 alpha:0.45].CGColor;
+    icon.titleLabel.font = [UIFont boldSystemFontOfSize:11];
+    [icon setTitle:@"SN 待机" forState:UIControlStateNormal];
     [icon setTitleColor:[UIColor whiteColor] forState:UIControlStateNormal];
     [icon addTarget:self action:@selector(togglePanel) forControlEvents:UIControlEventTouchUpInside];
     [win addSubview:icon];
@@ -379,7 +380,7 @@ static void SNWriteLog(NSString *line) {
     // 左上角标题（带版本号水印，方便肉眼确认装的是不是最新版）
     UILabel *title = [[UILabel alloc] init];
     title.tag = 100;
-    title.text = @"一键开播 · 定时下播  v1216";
+    title.text = @"一键开播 · 定时下播  v1218";
     title.font = [UIFont boldSystemFontOfSize:14];
     title.textColor = [UIColor colorWithRed:0.35 green:0.38 blue:0.44 alpha:1];
     [panel addSubview:title];
@@ -617,8 +618,8 @@ static void SNWriteLog(NSString *line) {
     CGFloat w = win.bounds.size.width;
     CGFloat h = win.bounds.size.height;
 
-    // 小圆图标：右侧靠上
-    self.iconBtn.frame = CGRectMake(w - 50, h * 0.22, 36, 36);
+    // 常驻倒计时浮条：右侧靠上，宽高由 refreshMiniBar 按文字自适应
+    self.iconBtn.frame = CGRectMake(w - 146, h * 0.22, 134, 28);
 
     // 面板：居中，宽 w-40，高 616（容纳下播时间/重开等待/循环次数三行 + 按钮 + 采集开关 + 诊断 + 日志入口）
     CGFloat pw = w - 40;
@@ -1049,7 +1050,8 @@ static void SNWriteLog(NSString *line) {
     NSMutableArray *texts = [NSMutableArray array];
     NSArray *overlayWords = @[@"[SN]", @"页面采集", @"点这里", @"自动关播", @"倒计时",
                               @"重新启用", @"执行中", @"已因违规", @"设置自动", @"运行日志",
-                              @"导出日志", @"清空日志", @"一键开播", @"立即测识别", @"查看运行日志"];
+                              @"导出日志", @"清空日志", @"一键开播", @"立即测识别", @"查看运行日志",
+                              @"距下次开播", @"距开播", @"自动开播中", @"即将开播", @"即将循环开播"];
     NSMutableArray *clean = [NSMutableArray array];
     for (NSDictionary *it in items) {
         NSString *t = it[@"text"];
@@ -1137,7 +1139,66 @@ static void SNWriteLog(NSString *line) {
     return @"已停止\n点「▶ 一键开播」再次开始";
 }
 
+// 收起态胶囊浮条的一行短文案：每秒刷新，让人一眼看到程序在跑、距离下次开播/下播还有多久
+- (NSString *)miniStatusText {
+    NSString *tag = kSNTestMode ? @"测" : @"";
+    if (self.fused) return @"⛔ 已熔断 · 点开重启";
+    NSDate *now = [NSDate date];
+    if (self.pendingOpenDate) {
+        NSTimeInterval r = [self.pendingOpenDate timeIntervalSinceDate:now];
+        return [NSString stringWithFormat:@"%@ 即将开播 %.0fs", tag, r > 0 ? ceil(r) : 0];
+    }
+    if (self.adaptiveMode) {
+        return [NSString stringWithFormat:@"%@ 自动开播中 · 剩%ld次", tag, (long)self.loopLeft];
+    }
+    if (self.explainPhase > 0) return [NSString stringWithFormat:@"%@ 商品讲解中", tag];
+    if (self.chain.count > 0) {
+        return [NSString stringWithFormat:@"%@ 正在下播 %ld/%lu", tag, (long)self.stepIndex + 1,
+                (unsigned long)self.chain.count];
+    }
+    if (self.nextIsClose && self.nextFireDate) {
+        NSTimeInterval r = [self.nextFireDate timeIntervalSinceDate:now];
+        return r > 0 ? [NSString stringWithFormat:@"%@ 直播中 · 下播 %@", tag, [self formatRemain:r]]
+                     : [NSString stringWithFormat:@"%@ 准备下播…", tag];
+    }
+    // 下播完成、等待循环重开：这是用户最关心的「距离下次开播还有多久」
+    if (self.loopLeft > 0 && self.nextFireDate) {
+        NSTimeInterval r = [self.nextFireDate timeIntervalSinceDate:now];
+        return r > 0 ? [NSString stringWithFormat:@"%@ 距下次开播 %@", tag, [self formatRemain:r]]
+                     : [NSString stringWithFormat:@"%@ 即将循环开播…", tag];
+    }
+    return @"SN 待机 · 点此开播";
+}
+
+// 每秒刷新胶囊浮条文字与自适应宽度（心跳里调用，纯 UI，不抓屏不 OCR）
+- (void)refreshMiniBar {
+    if (!self.iconBtn || self.iconBtn.hidden) return;
+    NSString *txt = [self miniStatusText];
+    if (![txt isEqualToString:[self.iconBtn titleForState:UIControlStateNormal]]) {
+        [self.iconBtn setTitle:txt forState:UIControlStateNormal];
+    }
+    CGFloat bw = [txt sizeWithAttributes:@{NSFontAttributeName: self.iconBtn.titleLabel.font}].width + 24;
+    if (bw < 90) bw = 90;
+    if (bw > 210) bw = 210;
+    UIView *sup = self.iconBtn.superview;
+    CGFloat w = sup ? sup.bounds.size.width : [UIScreen mainScreen].bounds.size.width;
+    CGRect f = self.iconBtn.frame;
+    f.size = CGSizeMake(bw, 28);
+    f.origin.x = w - bw - 12;
+    self.iconBtn.frame = f;
+    // 运行中绿色描边、熔断红色，进一步一眼分辨程序是否活着
+    if (self.fused) {
+        self.iconBtn.backgroundColor = [[UIColor colorWithRed:0.85 green:0.20 blue:0.20 alpha:1] colorWithAlphaComponent:0.82];
+    } else if (self.pendingOpenDate || self.adaptiveMode || self.explainPhase > 0 ||
+               self.chain.count > 0 || self.nextFireDate) {
+        self.iconBtn.backgroundColor = [[UIColor colorWithRed:0.10 green:0.55 blue:0.30 alpha:1] colorWithAlphaComponent:0.78];
+    } else {
+        self.iconBtn.backgroundColor = [[UIColor blackColor] colorWithAlphaComponent:0.58];
+    }
+}
+
 - (void)refreshPanelInfo {
+    [self refreshMiniBar];
     self.statusLabel.text = [self stateLine];
     if (self.fused) {
         self.statusLabel.textColor = [UIColor colorWithRed:0.85 green:0.20 blue:0.20 alpha:1];
@@ -1193,6 +1254,7 @@ static void SNWriteLog(NSString *line) {
         [self refreshPanelInfo];
     } else {
         [self dismissKeyboard];
+        [self refreshMiniBar];
     }
 }
 
@@ -1200,6 +1262,7 @@ static void SNWriteLog(NSString *line) {
     self.panel.hidden = YES;
     self.iconBtn.hidden = NO;
     [self dismissKeyboard];
+    [self refreshMiniBar];
 }
 
 // 用户点「立即测识别」：当场抓当前屏幕 OCR 一次，把认出的中文写进诊断行
@@ -1703,10 +1766,10 @@ static void SNWriteLog(NSString *line) {
     return -1;
 }
 
-// 讲解是否已成功打开：按钮由「讲解」变成「取消讲解 / 停止讲解」或商品图出现「讲解中」
+// 讲解是否已成功打开：按钮由「讲解」变成「取消讲解 / 停止讲解」，或出现「讲解中 / 展示中」
 - (BOOL)explainSucceeded:(NSString *)joined {
     return [joined containsString:@"取消讲解"] || [joined containsString:@"讲解中"] ||
-           [joined containsString:@"停止讲解"];
+           [joined containsString:@"停止讲解"] || [joined containsString:@"展示中"];
 }
 
 // 找与序号 1 同一行、符合 wantCancel 的讲解按钮
@@ -1787,14 +1850,19 @@ static void SNWriteLog(NSString *line) {
     }
 
     if (self.explainPhase == 2) {
-        // 重复讲解：认准商品序号「1」，点它右边的「取消讲解 / 停止讲解」
-        if (![self hasSerialOne:items]) {
-            self.explainStatus = @"等待认出商品序号1…";
-            [self refreshPanelInfo];
-            return;
-        }
+        // 重复讲解：优先认准商品序号「1」，点它右边的「取消讲解 / 停止讲解」；
+        // 无独立序号1 时放宽为直接找任意「取消讲解」，绝不死等序号
         CGFloat oneY = [self serialOneY:items size:size];
-        NSDictionary *cancelBtn = [self explainButtonInItems:items wantCancel:YES serialOne:oneY size:size];
+        NSDictionary *cancelBtn = (oneY >= 0)
+            ? [self explainButtonInItems:items wantCancel:YES serialOne:oneY size:size] : nil;
+        if (!cancelBtn) {
+            for (NSDictionary *item in items) {
+                NSString *t = item[@"text"];
+                if ([t containsString:@"取消讲解"] || [t containsString:@"停止讲解"]) {
+                    cancelBtn = item; break;
+                }
+            }
+        }
         if (!cancelBtn) {
             // 若序号1右边已经是「讲解」（说明已处于取消状态），直接去点讲解
             NSDictionary *startBtn = [self explainButtonInItems:items wantCancel:NO serialOne:oneY size:size];
@@ -1823,16 +1891,31 @@ static void SNWriteLog(NSString *line) {
     }
 
     if (self.explainPhase == 3) {
-        // 认准商品序号「1」，点它右边纯「讲解」按钮（排除「取消讲解/讲解中」）
-        if (![self hasSerialOne:items]) {
-            self.explainStatus = @"等待认出商品序号1…";
+        // 讲解其实已打开（按钮变「取消讲解/展示中/讲解中」）→ 直接进收起，不卡序号1
+        if ([self explainSucceeded:joined]) {
+            self.explainPhase = 4;
+            self.explainEnterTime = now;
+            self.explainStatus = @"讲解已打开，确认后收起";
             [self refreshPanelInfo];
             return;
         }
+        // 优先认准商品序号「1」，点它右边纯「讲解」按钮（排除「取消讲解/讲解中」）；
+        // 商品卡常无独立序号「1」，此时放宽为直接找任意纯「讲解」按钮，绝不死等序号
         CGFloat oneY = [self serialOneY:items size:size];
-        NSDictionary *startBtn = [self explainButtonInItems:items wantCancel:NO serialOne:oneY size:size];
+        NSDictionary *startBtn = (oneY >= 0)
+            ? [self explainButtonInItems:items wantCancel:NO serialOne:oneY size:size] : nil;
         if (!startBtn) {
-            self.explainStatus = @"认出序号1，待找「讲解」按钮";
+            for (NSDictionary *item in items) {
+                NSString *t = item[@"text"];
+                if (![t containsString:@"讲解"]) continue;
+                if ([t containsString:@"取消"] || [t containsString:@"停止"] ||
+                    [t containsString:@"讲解中"] || t.length > 6) continue;
+                startBtn = item;
+                break;
+            }
+        }
+        if (!startBtn) {
+            self.explainStatus = @"待找「讲解」按钮";
             [self refreshPanelInfo];
             return;
         }
@@ -1841,7 +1924,7 @@ static void SNWriteLog(NSString *line) {
                                 (1.0f - norm.origin.y - norm.size.height * 0.5) * size.height);
         [self tapAtPoint:p];
         [self markTap];
-        SNWriteLog([NSString stringWithFormat:@"商品讲解%@→认准序号1，点「讲解」(%.0f,%.0f)",
+        SNWriteLog([NSString stringWithFormat:@"商品讲解%@→点「讲解」(%.0f,%.0f)",
                     isRepeat ? @"(重复)" : @"(首次)", p.x, p.y]);
         self.explainPhase = 4;
         self.explainEnterTime = now;
@@ -2198,6 +2281,8 @@ static void SNWriteLog(NSString *line) {
 #pragma mark - 主循环
 
 - (void)scanOnce {
+    // 倒计时浮条每秒都刷新，哪怕 OCR 正在进行也不停，一眼证明程序还活着
+    [self refreshMiniBar];
     if (self.scanning) return;   // 上一轮没跑完，直接跳过，绝不堆积
     // 日志窗口开着时，只要有新日志就自动滚动显示（无需手动点刷新，方便直接截图发我）
     if (self.logPanel && !self.logPanel.hidden) {
