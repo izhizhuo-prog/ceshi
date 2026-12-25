@@ -64,12 +64,12 @@ static double SNRandRange(double lo, double hi) {
 static CGPoint const kSNPointPower    = {0.95, 0.095};  // 直播中右上角电源开关
 static CGPoint const kSNPointCloseX   = {0.06, 0.105};  // 总结页左上角 X
 static CGPoint const kSNPointPlus     = {0.50, 0.945};  // 主页底部中间 +
-static CGPoint const kSNPointDot      = {0.085, 0.25};  // 商品集 A 左边红色圆点
 static CGPoint const kSNPointBack     = {0.05, 0.085};  // 左上角 ＜
 // 关播确认弹窗右下「立即结束 / จบตอนนี้」按钮的兜底坐标（仅 OCR 完全认不出时用）
 static CGPoint const kSNPointEndNow   = {0.70, 0.59};
 // 商品讲解：直播画面底部工具栏「购物袋」图标；点弹窗上方空白处收起商品面板
-static CGPoint const kSNPointBag      = {0.60, 0.91};
+// 真机截图：底部工具栏购物袋中心约 (0.58, 0.935)
+static CGPoint const kSNPointBag      = {0.58, 0.935};
 static CGPoint const kSNPointOutside  = {0.30, 0.22};
 
 // 违规关键词（出现即熔断）—— 中/英/泰三语
@@ -769,7 +769,6 @@ static void SNWriteLog(NSString *line) {
     NSValue *pCloseX   = [NSValue valueWithCGPoint:kSNPointCloseX];
     NSValue *pPlus     = [NSValue valueWithCGPoint:kSNPointPlus];
     NSValue *pBack     = [NSValue valueWithCGPoint:kSNPointBack];
-    NSValue *pDot      = [NSValue valueWithCGPoint:kSNPointDot];
     return @[
         // 1) 条件弹窗（不固定，出现就点 X，没出现就自动跳过）
         @{ @"name": @"关优惠券弹窗", @"tag": @"coupon_x", @"cooldown": @6,
@@ -785,27 +784,34 @@ static void SNWriteLog(NSString *line) {
            @"closeSymbol": @YES, @"tapPoint": pCloseX },
 
         // 3) 主页 → 点中间 +
+        // 真机截图：个人主页底部「首页 商城 + 收件箱 主页」，只有「首页」没有「推荐」，
+        // 之前 all=YES 要求「首页+推荐」同时出现导致永远点不了 +。改为命中「首页」即可。
         @{ @"name": @"主页点+", @"tag": @"home_plus", @"cooldown": @6,
-           @"when": @[@"首页", @"推荐"], @"all": @YES,
+           @"when": @[@"首页", @"推荐"],
            @"tapPoint": pPlus },
 
         // 4) 拍摄页「相机 创作 直播」→ 点底部「直播」标签
-        // 真机诊断：OCR 能认出「直播」，但常漏认灰色小字「相机/创作」。
-        // 用 liveTab 自判定：只要认出底部独立的「直播」二字，直接点它的文字框中心（不猜坐标）；
-        // 若三个标签被连成一整行，则回退到实测坐标 (0.87,0.90)。不命中则跳过本规则，
-        // 避免落到「兜底关X/返回」把拍摄页关掉造成「点+进不去」死循环。
+        // 真机截图：拍摄页底部「相机 创作 直播」，顶部「添加音乐」；
+        // 开播准备页顶部「渐进式直播奖励」也含「直播」二字，必须用 forbidWhen 排除，
+        // 否则会把开播准备页点回拍摄页来回跳。定位用 OCR「直播」框中心/实测坐标。
         @{ @"name": @"拍摄页点直播", @"tag": @"shoot_live", @"cooldown": @6,
-           @"when": @[@"直播"], @"liveTab": @YES,
-           @"tapPoint": [NSValue valueWithCGPoint:CGPointMake(0.87, 0.90)] },
+           @"when": @[@"直播"],
+           @"forbidWhen": @[@"渐进式直播奖励", @"开启直播", @"直播目标", @"粉丝团", @"添加标题"],
+           @"liveTab": @YES,
+           @"tapPoint": [NSValue valueWithCGPoint:CGPointMake(0.85, 0.91)] },
 
         // 5) 企业抽屉 → 点 TikTok Shop（排在「点企业」前，避免混淆）
         @{ @"name": @"点TikTok Shop", @"tag": @"tiktok_shop", @"cooldown": @6,
            @"when": @[@"TikTok Shop", @"添加游戏"],
            @"tapKeyword": @[@"TikTok Shop"] },
 
-        // 6) 开播准备页 → 点「企业」（若企业不显示而是商品，则不触发，直接进商品流程）
+        // 6) 开播准备页 → 点「企业」（图2/图4 图标区第二行最右「企业」）
+        // 真机截图：此页有「企业」和「开启直播」，但「开启直播」不含「开播」二字，
+        // 之前 all=YES 三词全中导致永远点不了企业。改为命中「企业」即可，
+        // 并排除企业抽屉页(含 TikTok Shop/添加游戏)避免点抽屉标题。
         @{ @"name": @"点企业", @"tag": @"enterprise", @"cooldown": @6,
-           @"when": @[@"企业", @"开启直播", @"开播"], @"all": @YES,
+           @"when": @[@"企业"],
+           @"forbidWhen": @[@"TikTok Shop", @"添加游戏"],
            @"forbidFlag": @"goodsAdded",
            @"tapKeyword": @[@"企业"] },
 
@@ -816,18 +822,19 @@ static void SNWriteLog(NSString *line) {
            @"tapKeyword": @[@"添加商品"], @"minY": @0.70,
            @"flagClear": @"goodsAdded" },
 
-        // 8) 「添加商品」页 → 点顶部「直播商品集」
+        // 8) 「添加商品」页 → 点顶部「直播商品集 (2)」
+        // 真机截图：该行在 y≈0.155，之前 minY 0.20 把它排除了 → 点不到商品集。
         @{ @"name": @"点直播商品集", @"tag": @"goods_set", @"cooldown": @6,
            @"when": @[@"直播商品集"],
-           @"tapKeyword": @[@"直播商品集"], @"minY": @0.20, @"maxY": @0.50 },
+           @"tapKeyword": @[@"直播商品集"], @"minY": @0.10, @"maxY": @0.35 },
 
-        // 9) 「直播商品组合」页 → 先点左边圆圈选中商品集
+        // 9) 「直播商品组合」页 → 点第一个商品集左侧圆圈选中
+        // 商品集名字是随机的，绝不能写死或作为识别依据；
+        // 用 firstDot 按通用「件商品」行定位最靠上的第一个商品集，再点其左侧圆圈。
         @{ @"name": @"选商品集圆圈", @"tag": @"pick_dot", @"cooldown": @6,
-           @"when": @[@"直播商品组合", @"全部添加"],
+           @"when": @[@"直播商品组合"],
            @"forbidFlag": @"pickedSet",
-           @"tapKeyword": @[@"2033", @"齐全", @"件商品"], @"tapX": @(-0.35),
-           @"minY": @0.18, @"maxY": @0.55,
-           @"tapPoint": pDot,
+           @"firstDot": @YES,
            @"flagSet": @"pickedSet" },
 
         // 10) 已选中商品集 → 点底部「全部添加」
@@ -876,6 +883,8 @@ static void SNWriteLog(NSString *line) {
                 : [self text:joined containsAny:when];
             if (!ok) continue;
         }
+        // forbidWhen：命中任一排除词则跳过本规则（用于区分长相相似的两个页面）
+        if (r[@"forbidWhen"] && [self text:joined containsAny:r[@"forbidWhen"]]) continue;
         if (r[@"requireFlag"] && ![self.adaptiveFlags containsObject:r[@"requireFlag"]]) continue;
         if (r[@"forbidFlag"]  && [self.adaptiveFlags containsObject:r[@"forbidFlag"]])  continue;
         if ([r[@"requireSerial"] boolValue] && !hasSerial) continue;   // 必须有商品序号才点
@@ -892,6 +901,11 @@ static void SNWriteLog(NSString *line) {
             // 只有底部确实认出「直播」标签才算拍摄页；否则直接跳到下一条规则，
             // 绝不能落到本规则的 tapPoint 去误点别的页面
             if (![self hitBottomLiveTab:items size:size point:&p]) continue;
+            hit = YES;
+        }
+        if (!hit && [r[@"firstDot"] boolValue]) {
+            // 按「件商品」行定位第一个商品集左侧圆圈，与商品集名字无关
+            if (![self hitFirstSetDot:items size:size point:&p]) continue;
             hit = YES;
         }
         if (!hit && [r[@"closeSymbol"] boolValue]) {
@@ -992,8 +1006,11 @@ static void SNWriteLog(NSString *line) {
         CGFloat dy = fabs(cy - oneY);
         if (dy < bestDy) { bestDy = dy; best = item; }
     }
-    // 序号 1 与按钮须在同一商品卡附近（实测纵向差约 0.10，放宽到 0.16 容错）
-    if (best && oneY >= 0 && bestDy > size.height * 0.16) return nil;
+    // 序号 1 与按钮须在同一商品卡附近：
+    // 首次讲解时序号1在商品卡左上角(y≈0.63)、「讲解」按钮在右下角(y≈0.82)，差≈0.19；
+    // 讲解中/重复讲解时序号1与「取消讲解」在同排(y≈0.78/0.88)，差≈0.10。
+    // 放宽到 0.26 覆盖这两种布局，同时避免跨到下一张商品卡。
+    if (best && oneY >= 0 && bestDy > size.height * 0.26) return nil;
     return best;
 }
 
@@ -1290,20 +1307,20 @@ static void SNWriteLog(NSString *line) {
 }
 
 // 拍摄页底部「相机 创作 直播」里的「直播」标签精确定位。
-// 真机诊断：OCR 能认出「直播」二字，但常漏认旁边灰色小字「相机/创作」，
-// 所以不要求三词全中；只要底部区域认出「直播」就点它。
-// 分两种情况：
-//   A) 单独认出「直播」(短框) → 直接点该框中心，最准；
-//   B) OCR 把整行连成一句(如「相机 创作 直播」) → 点实测坐标 (0.87,0.90)，避免点偏到「创作」。
+// 真机诊断：OCR 能认出「直播」，但常漏认旁边灰色小字「相机/创作」，
+// 所以不要求三词全中；只要下半屏认出「直播」就判定在拍摄页。
+// 点击位置策略（防点偏）：
+//   A) 若单独认出「直播」短框 → 用该框中心（OCR 框是屏幕坐标系，不受斜拍透视影响，最准）；
+//   B) 若整行连成一句（如「相机 创作 直播」）→ 用真机像素实测坐标 (0.85, 0.91)。
 // 排除「开启直播/开始直播/直播商品/直播竞拍」等其它页面的长按钮词，绝不误点。
 - (BOOL)hitBottomLiveTab:(NSArray<NSDictionary *> *)items
                     size:(CGSize)size
                    point:(CGPoint *)outPoint {
     NSArray *exclude = @[@"开播", @"开启", @"开始", @"商品", @"竞拍", @"拍卖",
                          @"总结", @"优惠", @"添加", @"回放", @"结束", @"记录", @"预告"];
+    BOOL onShootPage = NO;
     NSDictionary *shortBest = nil;
     NSUInteger shortLen = NSUIntegerMax;
-    BOOL wholeRow = NO;
     for (NSDictionary *item in items) {
         NSString *t = [item[@"text"] stringByTrimmingCharactersInSet:
                        [NSCharacterSet whitespaceAndNewlineCharacterSet]];
@@ -1314,26 +1331,55 @@ static void SNWriteLog(NSString *line) {
         CGRect norm = [item[@"box"] CGRectValue];
         // Vision 原点左下 → 转 UIKit 归一化 y（0 顶 1 底）
         CGFloat cy = 1.0f - norm.origin.y - norm.size.height * 0.5;
-        if (cy < 0.70) continue;   // 必须是下半屏标签行，排除顶部/中间的「直播」
-        // 整行识别（含「相机」或「创作」或明显是一整句）→ 记下，等没有独立短框时用实测坐标
-        if ([t containsString:@"相机"] || [t containsString:@"创作"] || t.length > 4) {
-            wholeRow = YES;
-            continue;
+        if (cy < 0.78) continue;   // 必须是底部标签行，排除顶部/中间的「直播」
+        onShootPage = YES;
+        // 独立短框（「直播」二字，不含相机/创作、非整行长句）→ 候选用于精确定位
+        if (t.length <= 3 && ![t containsString:@"相机"] && ![t containsString:@"创作"] &&
+            t.length < shortLen) {
+            shortLen = t.length;
+            shortBest = item;
         }
-        // 独立的「直播」短框 → 选最短的（最准，优先）
-        if (t.length < shortLen) { shortLen = t.length; shortBest = item; }
     }
+    if (!onShootPage) return NO;
     if (shortBest) {
         CGRect norm = [shortBest[@"box"] CGRectValue];
-        *outPoint = CGPointMake((norm.origin.x + norm.size.width * 0.5) * size.width,
-                                (1.0f - norm.origin.y - norm.size.height * 0.5) * size.height);
+        CGFloat cx = norm.origin.x + norm.size.width * 0.5;
+        CGFloat cy = 1.0f - norm.origin.y - norm.size.height * 0.5;
+        // 夹逼到实测「直播」标签区(x 0.78~0.90, y 0.86~0.96)，防止 OCR 异常框点偏
+        if (cx < 0.78) cx = 0.78;
+        if (cx > 0.90) cx = 0.90;
+        if (cy < 0.86) cy = 0.86;
+        if (cy > 0.96) cy = 0.96;
+        *outPoint = CGPointMake(cx * size.width, cy * size.height);
         return YES;
     }
-    if (wholeRow) {
-        *outPoint = CGPointMake(0.87 * size.width, 0.90 * size.height);
-        return YES;
+    // 整行识别时用真机像素实测坐标：「直播」约在 (0.85, 0.91)
+    *outPoint = CGPointMake(0.85 * size.width, 0.91 * size.height);
+    return YES;
+}
+
+// 「直播商品组合」页：点第一个商品集左侧的圆圈选中。
+// 商品集名字是随机的，绝不能写死或作为识别关键词；
+// 改为认通用的「件商品」描述行定位第一个商品集，再点其左侧圆圈(x≈0.10)。
+// 取最靠上(UIKit cy 最大)的「件商品」行 = 第一个商品集；认不出时回退实测坐标。
+- (BOOL)hitFirstSetDot:(NSArray<NSDictionary *> *)items
+                  size:(CGSize)size
+                 point:(CGPoint *)outPoint {
+    NSDictionary *top = nil;
+    CGFloat bestCy = -1;
+    for (NSDictionary *item in items) {
+        NSString *t = [item[@"text"] stringByTrimmingCharactersInSet:
+                       [NSCharacterSet whitespaceAndNewlineCharacterSet]];
+        if (![t containsString:@"件商品"]) continue;
+        CGRect norm = [item[@"box"] CGRectValue];
+        CGFloat cy = 1.0f - norm.origin.y - norm.size.height * 0.5;
+        if (cy > bestCy) { bestCy = cy; top = item; }
     }
-    return NO;
+    CGFloat cy = top ? (bestCy - 0.015) : 0.16;   // 副标题略低于圆圈中心，减一点对齐圆圈
+    if (cy < 0.12) cy = 0.12;
+    if (cy > 0.22) cy = 0.22;
+    *outPoint = CGPointMake(0.10 * size.width, cy * size.height);
+    return YES;
 }
 
 // 检查识别结果里有没有「商品序号 1 2 3 4」：独立的单个数字 1~9（商品卡左上角序号）。
