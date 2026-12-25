@@ -1,5 +1,6 @@
 #import <UIKit/UIKit.h>
 #import <Vision/Vision.h>
+#import <objc/runtime.h>
 
 // 点击策略轮换顺序：sendEvent(0) → 手势target直调(3) → 直接touches(1) → Moved+sendEvent(2)
 // TikTok 底部「直播」这类自定义 UIView 最吃「手势target直调」，故放在第 2 顺位尽快尝试。
@@ -8,6 +9,20 @@ static NSInteger SNNextTapStrategy(NSInteger cur) {
     if (cur == 3) return 1;
     if (cur == 1) return 2;
     return 0;   // cur == 2 -> 0
+}
+
+// 某类是否真正重写了 touches 方法（而非从 UIView 继承的空实现）。
+// 默认 UIView 都 respondsToSelector:touchesBegan:，直接判断会把触摸发给错误的空壳 view。
+static BOOL SNClassOverridesTouches(Class cls) {
+    SEL b = @selector(touchesBegan:withEvent:);
+    SEL e = @selector(touchesEnded:withEvent:);
+    Method mb = class_getInstanceMethod(cls, b);
+    Method me = class_getInstanceMethod(cls, e);
+    Method bb = class_getInstanceMethod([UIView class], b);
+    Method be = class_getInstanceMethod([UIView class], e);
+    BOOL ovB = (mb && bb && method_getImplementation(mb) != method_getImplementation(bb));
+    BOOL ovE = (me && be && method_getImplementation(me) != method_getImplementation(be));
+    return ovB || ovE;
 }
 
 // ============================================================
@@ -71,9 +86,9 @@ static double SNRandRange(double lo, double hi) {
 
 // 纯图标按钮的归一化坐标 (x,y)：0=左/上，1=右/下。真机若点不准，微调这几个数
 static CGPoint const kSNPointPower    = {0.95, 0.095};  // 直播中右上角电源开关
-static CGPoint const kSNPointCloseX   = {0.06, 0.105};  // 总结页左上角 X
-static CGPoint const kSNPointPlus     = {0.50, 0.945};  // 主页底部中间 +
-static CGPoint const kSNPointBack     = {0.05, 0.085};  // 左上角 ＜
+static CGPoint const kSNPointCloseX   = {0.068, 0.09};  // 总结页左上角 X（页面图鉴实测 0.068,0.083）
+static CGPoint const kSNPointPlus     = {0.50, 0.945};  // 主页底部中间 +（实测命中 AWETabBarPlusButton，勿改）
+static CGPoint const kSNPointBack     = {0.068, 0.09};  // 左上角 ＜（页面图鉴实测 0.068,0.083）
 // 关播确认弹窗右下「立即结束 / จบตอนนี้」按钮的兜底坐标（仅 OCR 完全认不出时用）
 static CGPoint const kSNPointEndNow   = {0.70, 0.59};
 // 商品讲解：直播画面底部工具栏「购物袋」图标；点弹窗上方空白处收起商品面板
@@ -254,6 +269,7 @@ static void SNWriteLog(NSString *line) {
 - (void)scheduleScan;
 - (BOOL)text:(NSString *)a similarTo:(NSString *)b;
 - (void)dumpViewsNearPoint:(CGPoint)point inWindow:(UIWindow *)win;
+- (BOOL)snFireBottomLiveGestureInWindow:(UIWindow *)win;
 @end
 
 @implementation SNAutomationEngine
@@ -1213,7 +1229,7 @@ static void SNWriteLog(NSString *line) {
            @"when": @[@"直播"],
            @"forbidWhen": @[@"渐进式直播奖励", @"开启直播", @"直播目标", @"粉丝团", @"添加标题"],
            @"liveTab": @YES,
-           @"tapPoint": [NSValue valueWithCGPoint:CGPointMake(0.85, 0.91)] },
+           @"tapPoint": [NSValue valueWithCGPoint:CGPointMake(0.830, 0.921)] },
 
         // 5) 企业抽屉 → 点 TikTok Shop（排在「点企业」前，避免混淆）
         @{ @"name": @"点TikTok Shop", @"tag": @"tiktok_shop", @"cooldown": @6,
@@ -2382,6 +2398,65 @@ static void SNWriteLog(NSString *line) {
                 point.x, point.y, [lines componentsJoinedByString:@"\n"]]);
 }
 
+// 兜底：全 window 找底部区域带 live/tab 关键字的手势 target/action 并直调。
+// TikTok 底部「直播」tab 的手势有时挂在不位于命中父链上的兄弟/容器 view 上。
+- (BOOL)snFireBottomLiveGestureInWindow:(UIWindow *)win {
+    if (!win) return NO;
+    CGSize ws = win.bounds.size;
+    NSMutableArray *queue = [NSMutableArray arrayWithObject:win];
+    NSInteger visited = 0;
+    while (queue.count && visited < 3000) {
+        UIView *v = queue.lastObject;
+        [queue removeLastObject];
+        visited++;
+        for (UIView *sub in v.subviews) [queue addObject:sub];
+        if (!v.userInteractionEnabled) continue;
+        CGRect f = [v convertRect:v.bounds toView:win];
+        CGFloat ny = ws.height > 0 ? (f.origin.y + f.size.height * 0.5) / ws.height : 0;
+        if (ny < 0.80) continue;   // 只看底部区域
+        for (UIGestureRecognizer *g in v.gestureRecognizers) {
+            if (!g.enabled) continue;
+            NSMutableArray *acts = [NSMutableArray array];
+            NSArray *ts = nil;
+            @try { ts = [g valueForKey:@"_targets"]; } @catch (NSException *e) {}
+            for (id tObj in ts) {
+                id tg = nil; NSString *act = nil;
+                @try { tg = [tObj valueForKey:@"_target"]; act = [tObj valueForKey:@"_action"]; } @catch (NSException *e) {}
+                if (tg && act) [acts addObject:@[tg, act]];
+            }
+            NSArray *tas = nil;
+            @try { tas = [g valueForKey:@"_targetActions"]; } @catch (NSException *e) {}
+            for (id ta in tas) {
+                id tg = nil; NSString *act = nil;
+                @try { tg = [ta valueForKey:@"_target"]; act = [ta valueForKey:@"_action"]; } @catch (NSException *e) {}
+                if (tg && act) [acts addObject:@[tg, act]];
+            }
+            for (NSArray *pair in acts) {
+                id tg = pair[0]; NSString *act = pair[1];
+                NSString *low = [act lowercaseString];
+                NSString *tc = NSStringFromClass([tg class]);
+                NSString *tcl = [tc lowercaseString];
+                BOOL hitName = ([low containsString:@"live"] || [low containsString:@"tab"] ||
+                                [tcl containsString:@"live"] || [tcl containsString:@"tab"] ||
+                                [act containsString:@"直播"]);
+                if (!hitName) continue;
+                SEL sel = NSSelectorFromString(act);
+                if (![tg respondsToSelector:sel]) continue;
+                NSMethodSignature *sig = [tg methodSignatureForSelector:sel];
+                if (!sig) continue;
+                NSInvocation *inv = [NSInvocation invocationWithMethodSignature:sig];
+                [inv setTarget:tg]; [inv setSelector:sel];
+                if (sig.numberOfArguments >= 3) { id arg = g; [inv setArgument:&arg atIndex:2]; }
+                @try { [inv invoke]; } @catch (NSException *e) {}
+                SNWriteLog([NSString stringWithFormat:@"底部直播手势兜底(策略3): %@ %@ on %@",
+                            tc, act, NSStringFromClass(v.class)]);
+                return YES;
+            }
+        }
+    }
+    return NO;
+}
+
 - (void)tapAtPoint:(CGPoint)point {
     UIWindow *win = [self baseWindow];   // 明确排除悬浮窗口，避免误点到浮层
     if (!win) return;
@@ -2445,8 +2520,7 @@ static void SNWriteLog(NSString *line) {
             UIEvent *event = [self snEventWithTouches:touches inWindow:win];
             UIView *target = hit;
             while (target) {
-                if (target.userInteractionEnabled &&
-                    [target respondsToSelector:@selector(touchesBegan:withEvent:)]) {
+                if (target.userInteractionEnabled && SNClassOverridesTouches(target.class)) {
                     [target touchesBegan:touches withEvent:event];
                     [touch setValue:@(UITouchPhaseEnded) forKey:@"_phase"];
                     [target touchesEnded:touches withEvent:event];
@@ -2456,15 +2530,26 @@ static void SNWriteLog(NSString *line) {
                 }
                 target = target.superview;
             }
+            // 父链没有真正重写 touches 的 view：也对命中 view 补发一次，并做诊断
+            [self dumpViewsNearPoint:point inWindow:win];
+            [hit touchesBegan:touches withEvent:event];
+            [touch setValue:@(UITouchPhaseEnded) forKey:@"_phase"];
+            [hit touchesEnded:touches withEvent:event];
+            SNWriteLog([NSString stringWithFormat:@"直接touches兜底(策略1): %@",
+                        NSStringFromClass(hit.class)]);
+            return;
         }
 
-        // 策略 3：直接触发 hit 及父链上 UITapGestureRecognizer 的 target/action（绕过手势状态机）
+        // 策略 3：直接触发 hit 及父链上手势的 target/action（绕过手势状态机）
+        // 不限 UITapGestureRecognizer：TikTok 底部「直播」自定义 tab 可能挂的是
+        // 长按/自定义手势，或手势 target 存在 _targetActions 而非 _targets。
         if (strat == 3) {
             UIView *target = hit;
             while (target) {
                 BOOL fired = NO;
                 for (UIGestureRecognizer *g in target.gestureRecognizers) {
-                    if (![g isKindOfClass:[UITapGestureRecognizer class]] || !g.enabled) continue;
+                    if (!g.enabled) continue;
+                    NSMutableArray *acts = [NSMutableArray array];
                     NSArray *ts = nil;
                     @try { ts = [g valueForKey:@"_targets"]; } @catch (NSException *e) {}
                     for (id tObj in ts) {
@@ -2473,7 +2558,21 @@ static void SNWriteLog(NSString *line) {
                             tg = [tObj valueForKey:@"_target"];
                             act = [tObj valueForKey:@"_action"];
                         } @catch (NSException *e) {}
-                        if (!tg || !act) continue;
+                        if (tg && act) [acts addObject:@[tg, act]];
+                    }
+                    // iOS 15+ 部分手势改用 _targetActions
+                    NSArray *tas = nil;
+                    @try { tas = [g valueForKey:@"_targetActions"]; } @catch (NSException *e) {}
+                    for (id ta in tas) {
+                        id tg = nil; NSString *act = nil;
+                        @try {
+                            tg = [ta valueForKey:@"_target"];
+                            act = [ta valueForKey:@"_action"];
+                        } @catch (NSException *e) {}
+                        if (tg && act) [acts addObject:@[tg, act]];
+                    }
+                    for (NSArray *pair in acts) {
+                        id tg = pair[0]; NSString *act = pair[1];
                         SEL sel = NSSelectorFromString(act);
                         if (![tg respondsToSelector:sel]) continue;
                         NSMethodSignature *sig = [tg methodSignatureForSelector:sel];
@@ -2496,7 +2595,9 @@ static void SNWriteLog(NSString *line) {
                 }
                 target = target.superview;
             }
-            // 没找到手势 target，退回 sendEvent
+            // 没找到手势 target：先 dump 命中链诊断，再试底部直播手势兜底，最后退回 sendEvent
+            [self dumpViewsNearPoint:point inWindow:win];
+            if ([self snFireBottomLiveGestureInWindow:win]) return;
             UITouch *touch = [self snTouchAt:point inWindow:win view:hit
                                        phase:UITouchPhaseBegan identifier:tid];
             UIEvent *event = [self snEventWithTouches:[NSSet setWithObject:touch] inWindow:win];
@@ -2508,7 +2609,7 @@ static void SNWriteLog(NSString *line) {
             return;
         }
     } @catch (NSException *ex) {
-        SNWriteLog([NSString stringWithFormat:@"点击策略%ld失败: %@", (long)strat, ex.reason]);
+        SNWriteLog([NSString stringWithFormat:@"点击策略%ld失败: %@", (long)(self.tapStrategy % 4), ex.reason]);
     } @finally {
         self.iconBtn.hidden = ih; self.panel.hidden = ph; self.logPanel.hidden = lh;
         self.iconBtn.alpha = ia; self.panel.alpha = pa; self.logPanel.alpha = la;
