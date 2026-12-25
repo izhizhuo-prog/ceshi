@@ -217,6 +217,8 @@ static void SNWriteLog(NSString *line) {
 @property (nonatomic, copy)   NSString *lastRuleTag;      // 自适应：上一条执行的规则名
 @property (nonatomic, strong) NSDate  *lastRuleTime;      // 自适应：上一条执行时刻
 @property (nonatomic, assign) BOOL     goodsAdded;        // 自适应：本轮重开商品是否已添加完成
+@property (nonatomic, assign) BOOL     didAddGoods;       // 自适应：已看到「已加入直播」结果页，商品加好不可逆（直到下次重开）
+@property (nonatomic, assign) NSInteger snStage;          // 自适应：当前识别到的页面阶段（自动跟随当前屏幕，吸收手动操作）
 @property (nonatomic, strong) NSMutableSet<NSString *> *adaptiveFlags; // 自适应状态标记（如 pickedSet）
 @property (nonatomic, strong) NSMutableDictionary<NSString *, NSDate *> *ruleLastRun; // 各规则上次执行时刻（防重复点）
 @property (nonatomic, strong) NSDate  *lastScanTime;      // 自适应：上次 OCR 时刻（节流防卡）
@@ -280,7 +282,9 @@ static void SNWriteLog(NSString *line) {
 - (BOOL)isLiveRoomScreen:(NSString *)joined;
 - (void)enterLiveSessionWithReason:(NSString *)reason;
 - (void)toggleTouchSpyMode;
-- (void)spyLogTouch:(UITouch *)t phase:(UITouchPhase)ph;
+- (void)spyLogTouch:(UITouch *)t phase:(UITouchPhase)ph afterEvent:(BOOL)after;
+- (NSInteger)snDetectStage:(NSString *)joined items:(NSArray<NSDictionary *> *)items;
+- (BOOL)hasGoodsOnPickPanel:(NSArray<NSDictionary *> *)items joined:(NSString *)joined;
 @end
 
 @implementation SNAutomationEngine
@@ -321,7 +325,7 @@ static void SNWriteLog(NSString *line) {
     self.timer = [NSTimer scheduledTimerWithTimeInterval:kSNHeartbeat
                                                  target:self selector:@selector(scanOnce)
                                                userInfo:nil repeats:YES];
-    SNWriteLog([NSString stringWithFormat:@"【v1210 新版·透视修复+跳过滚动识别器】启动：默认 %.0f 分钟后下播、下播后 1~5 分随机循环开播、共 %ld 次，点「一键开播」开始%@",
+    SNWriteLog([NSString stringWithFormat:@"【v1212 新版·已加商品识别+直播间守卫修复】启动：默认 %.0f 分钟后下播、下播后 1~5 分随机循环开播、共 %ld 次，点「一键开播」开始%@",
                 [self defaultCloseTotalMin], (long)self.loopLeft, self.fused ? @"（当前已熔断）" : @""]);
 }
 
@@ -374,7 +378,7 @@ static void SNWriteLog(NSString *line) {
     // 左上角标题（带版本号水印，方便肉眼确认装的是不是最新版）
     UILabel *title = [[UILabel alloc] init];
     title.tag = 100;
-    title.text = @"一键开播 · 定时下播  v1210";
+    title.text = @"一键开播 · 定时下播  v1212";
     title.font = [UIFont boldSystemFontOfSize:14];
     title.textColor = [UIColor colorWithRed:0.35 green:0.38 blue:0.44 alpha:1];
     [panel addSubview:title];
@@ -896,47 +900,77 @@ static void SNWriteLog(NSString *line) {
 }
 
 // 触摸透视记录：真实触摸的命中 view、向上父链、每层挂着的手势及状态（只读不改）
-- (void)spyLogTouch:(UITouch *)t phase:(UITouchPhase)ph {
+// after=NO：%orig 前记命中链与按下/抬起；after=YES：%orig 后记谁接走了这次点击。
+- (void)spyLogTouch:(UITouch *)t phase:(UITouchPhase)ph afterEvent:(BOOL)after {
     UIView *v = t.view;
     UIWindow *win = t.window;
-    if (!v || !win) { SNWriteLog(@"触摸透视: 该触摸无 view/window，跳过"); return; }
-    NSString *phStr;
-    switch (ph) {
-        case UITouchPhaseBegan: phStr = @"按下"; break;
-        case UITouchPhaseEnded: phStr = @"抬起"; break;
-        default: phStr = @"其他"; break;
+    if (!v || !win) {
+        if (!after) SNWriteLog(@"触摸透视: 该触摸无 view/window，跳过");
+        return;
     }
-    NSMutableString *s = [NSMutableString stringWithFormat:
-        @"触摸透视[%@] 坐标 %@ 命中 %@\n",
-        phStr, NSStringFromCGPoint([t locationInView:win]), NSStringFromClass(v.class)];
-    UIView *c = v;
-    int depth = 0;
-    while (c && depth < 8) {
-        [s appendFormat:@"  L%d %@ frame=%@\n", depth, NSStringFromClass(c.class),
-            NSStringFromCGRect(c.frame)];
-        for (UIGestureRecognizer *g in c.gestureRecognizers) {
-            [s appendFormat:@"      ↳手势 %@ enabled=%d state=%ld\n",
-                NSStringFromClass(g.class), g.enabled ? 1 : 0, (long)g.state];
-        }
-        c = c.superview;
-        depth++;
-    }
-    // 抬起时顺带看手势最终状态：哪个识别器把这次点击接走了
-    if (ph == UITouchPhaseEnded) {
-        c = v; depth = 0;
+    NSString *phStr = (ph == UITouchPhaseBegan) ? @"按下" :
+                      (ph == UITouchPhaseEnded) ? @"抬起" : @"其他";
+    if (!after) {
+        NSMutableString *s = [NSMutableString stringWithFormat:
+            @"触摸透视[%@] 坐标 %@ 命中 %@\n",
+            phStr, NSStringFromCGPoint([t locationInView:win]), NSStringFromClass(v.class)];
+        UIView *c = v;
+        int depth = 0;
         while (c && depth < 8) {
+            [s appendFormat:@"  L%d %@ frame=%@\n", depth, NSStringFromClass(c.class),
+                NSStringFromCGRect(c.frame)];
             for (UIGestureRecognizer *g in c.gestureRecognizers) {
-                if (g.state == UIGestureRecognizerStateEnded ||
-                    g.state == UIGestureRecognizerStateChanged) {
-                    [s appendFormat:@"  ★抬起时手势 %@ 触发成功(state=%ld)\n",
-                        NSStringFromClass(g.class), (long)g.state];
-                }
+                [s appendFormat:@"      ↳手势 %@ enabled=%d state=%ld\n",
+                    NSStringFromClass(g.class), g.enabled ? 1 : 0, (long)g.state];
             }
             c = c.superview;
             depth++;
         }
+        SNWriteLog(s);
+        return;
     }
+    // %orig 后：看手势最终状态，哪个识别器把这次点击接走了
+    if (ph != UITouchPhaseEnded) return;
+    NSMutableString *s = [NSMutableString stringWithFormat:
+        @"触摸透视[抬起后] 坐标 %@ 命中 %@\n",
+        NSStringFromCGPoint([t locationInView:win]), NSStringFromClass(v.class)];
+    UIView *c = v;
+    int depth = 0;
+    BOOL any = NO;
+    while (c && depth < 8) {
+        for (UIGestureRecognizer *g in c.gestureRecognizers) {
+            if (g.state == UIGestureRecognizerStateEnded ||
+                g.state == UIGestureRecognizerStateChanged) {
+                [s appendFormat:@"  ★ %@ 触发成功(state=%ld) on %@\n",
+                    NSStringFromClass(g.class), (long)g.state, NSStringFromClass(c.class)];
+                any = YES;
+            }
+        }
+        c = c.superview;
+        depth++;
+    }
+    if (!any) [s appendString:@"  （本次无手势识别器触发）\n"];
     SNWriteLog(s);
+}
+
+// 页面阶段识别：按当前屏幕文字判断处于开播链路哪一阶段（与历史 flag 无关，
+// 因此你手动点了任何一步、或页面跳转顺序和预期不同，程序下一轮都能自动认出来并接上）。
+// 1=拍摄页 2=开播准备页 3=企业抽屉 4=选择直播商品 5=添加商品页
+// 6=直播商品组合 7=结果页(已加入直播) 8=商品已加好待开播 9=直播间
+- (NSInteger)snDetectStage:(NSString *)joined items:(NSArray<NSDictionary *> *)items {
+    if ([self isLiveRoomScreen:joined]) return 9;
+    if ([self text:joined containsAny:@[@"已加入直播", @"件商品已加入", @"商品已下架"]]) return 7;
+    if ([self text:joined containsAny:@[@"直播商品组合", @"全部添加"]]) return 6;
+    if ([self text:joined containsAny:@[@"直播商品集"]]) return 5;
+    if ([self text:joined containsAny:@[@"TikTok Shop", @"添加游戏"]]) return 3;
+    if ([self text:joined containsAny:@[@"选择直播商品", @"一口价", @"通过一口价发品"]]) return 4;
+    if ([self text:joined containsAny:@[@"开启直播", @"开始直播", @"渐进式直播奖励",
+                                        @"添加标题", @"直播目标", @"LIVE Manager"]]) {
+        return self.didAddGoods ? 8 : 2;
+    }
+    if ([self text:joined containsAny:@[@"相机", @"创作", @"添加音乐"]]) return 1;
+    (void)items;
+    return 0;
 }
 
 // 页面指纹匹配：用识别到的词集合与页面库求重合度，返回「页面#N 名字」；认不出则新建页面
@@ -1218,6 +1252,8 @@ static void SNWriteLog(NSString *line) {
     self.chain = nil;
     self.adaptiveMode = NO;
     self.adaptiveFlags = [NSMutableSet set];
+    self.didAddGoods = NO;
+    self.snStage = 0;
     self.ruleLastRun = [NSMutableDictionary dictionary];
     self.loopLeft = loops;
     [d setInteger:loops forKey:kSNLoopLeftKey];
@@ -1365,11 +1401,19 @@ static void SNWriteLog(NSString *line) {
            @"flagClear": @"pickedSet" },
 
         // 11) 「结果 / 多少件商品已加入直播」页 → 点左上 <
+        //     命中即视为商品已加好（didAddGoods 不可逆），此后绝不再返回去重加商品。
         @{ @"name": @"结果页点返回", @"tag": @"result_back", @"cooldown": @6,
            @"when": @[@"已加入直播", @"件商品已加入"],
-           @"closeSymbol": @YES, @"tapPoint": pBack },
+           @"flagSet": @"didAddGoods", @"tapPoint": pBack },
 
-        // 12) 商品半屏「完成」：只有检测到商品序号（添加成功）才点，标记商品已加好
+        // 11.5) 结果页返回后回到「直播商品组合」页（商品已加好）→ 点左上 < 退回商品列表，
+        //       绝不再点「选商品集圆圈/全部添加」（此前就是在这里死循环）。
+        @{ @"name": @"加好后从商品集返回", @"tag": @"after_add_back", @"cooldown": @6,
+           @"when": @[@"直播商品组合", @"全部添加"],
+           @"requireFlag": @"didAddGoods",
+           @"tapPoint": pBack },
+
+        // 12) 商品半屏「完成」：检测到商品序号，或已确认加好商品(didAddGoods) → 点「完成」
         @{ @"name": @"确认有商品→点完成", @"tag": @"goods_done", @"cooldown": @6,
            @"when": @[@"完成", @"选择直播商品", @"一口价"],
            @"requireSerial": @YES,
@@ -1400,11 +1444,38 @@ static void SNWriteLog(NSString *line) {
     NSDate *now = [NSDate date];
     // 自动识别当前处于哪一页（用采集到的页面图鉴比对），显示到面板诊断行
     if (self.pageBook) self.lastPageInfo = [self matchPageForText:joined items:items size:size];
-    // 卡住自愈看门狗：自适应开播中若超过 20 秒没有任何真实点击进展
+
+    // 【阶段自动跟随】每轮按当前屏幕文字识别阶段，与历史 flag 无关。
+    // 这样你手动点了任何一步、或页面跳转顺序与预期不同，程序下一轮都能认出来并接上，
+    // 不会再「走一步停一步 / 帮它按了也不会自己识别」。
+    NSInteger stage = [self snDetectStage:joined items:items];
+    BOOL goodsOnPanel = [self hasGoodsOnPickPanel:items joined:joined];  // 「一口价」页已有商品卡
+    // 商品已加好的两种可靠信号：①「已加入直播」结果页；②「一口价」页出现价格/已售出件数。
+    // 任一出现即不可逆锁定，此后绝不再点「＋添加商品/直播商品集/选圆圈/全部添加」。
+    if ((stage == 7 || goodsOnPanel) && !self.didAddGoods) {
+        self.didAddGoods = YES;
+        self.goodsAdded = YES;
+        [self.adaptiveFlags addObject:@"didAddGoods"];
+        [self.adaptiveFlags addObject:@"goodsAdded"];
+        SNWriteLog([NSString stringWithFormat:@"【阶段推进】%@ → 商品已加好，本轮锁定不再重复添加商品",
+                    stage == 7 ? @"已看到「已加入直播」结果页" : @"「一口价」页已出现商品卡(价格/已售出)"]);
+    }
+    if (stage != self.snStage) {
+        SNWriteLog([NSString stringWithFormat:@"【页面识别】阶段 #%ld→#%ld（自动跟随当前屏幕，手动操作也能接上）",
+                    (long)self.snStage, (long)stage]);
+        self.snStage = stage;
+        // 页面变了就重置「同一规则连点」判断，避免误判而疯狂换策略
+        self.sameRuleTapCount = 0;
+        self.lastTapOcrText = nil;
+        self.lastAdaptiveTapTag = nil;
+    }
+
+    // 卡住自愈看门狗：自适应开播中若超过 35 秒没有任何真实点击进展
     // （例如卡在相机页、OCR 既认不出「直播」也认不出 X），自动点左上 X 退回、
     // 清空规则冷却与状态标记，重走流程，绝不让程序一直卡着没动作。
+    // 注意：结果页/已加好商品时不点 X 退回（避免把加好的商品流程退回重来）。
     if (!self.lastAdaptiveTapTime) self.lastAdaptiveTapTime = now;
-    if ([now timeIntervalSinceDate:self.lastAdaptiveTapTime] > 20.0) {
+    if ([now timeIntervalSinceDate:self.lastAdaptiveTapTime] > 35.0 && !self.didAddGoods) {
         self.stuckRecoverCount += 1;
         CGPoint ep = CGPointMake(kSNPointCloseX.x * size.width, kSNPointCloseX.y * size.height);
         [self tapAtPoint:ep];
@@ -1415,12 +1486,13 @@ static void SNWriteLog(NSString *line) {
         self.lastTapOcrText = nil;
         self.lastAdaptiveTapTag = nil;
         self.tapStrategy = SNNextTapStrategy(self.tapStrategy);   // 自愈后也换一种点击方式再试
-        SNWriteLog([NSString stringWithFormat:@"【卡住自愈 #%ld】超过20秒无点击进展，点左上X退回(%.0f,%.0f)重走，并切换点击策略→策略%ld；识别:%@",
+        SNWriteLog([NSString stringWithFormat:@"【卡住自愈 #%ld】超过35秒无点击进展，点左上X退回(%.0f,%.0f)重走，并切换点击策略→策略%ld；识别:%@",
                     (long)self.stuckRecoverCount, ep.x, ep.y, (long)self.tapStrategy, joined]);
         [self refreshPanelInfo];
         return;
     }
-    BOOL hasSerial = [self hasProductSerial:items];   // 商品卡有没有序号 1 2 3 4（是否添加成功）
+    // 商品是否已加好：序号 1 2 3 4 / 一口价页有商品卡 / 已不可逆锁定
+    BOOL hasSerial = [self hasProductSerial:items] || goodsOnPanel || self.didAddGoods;
     for (NSDictionary *r in [self adaptiveRules]) {
         NSArray *when = r[@"when"];
         if (when.count) {
@@ -1433,9 +1505,11 @@ static void SNWriteLog(NSString *line) {
         if (r[@"forbidWhen"] && [self text:joined containsAny:r[@"forbidWhen"]]) continue;
         if (r[@"requireFlag"] && ![self.adaptiveFlags containsObject:r[@"requireFlag"]]) continue;
         if (r[@"forbidFlag"]  && [self.adaptiveFlags containsObject:r[@"forbidFlag"]])  continue;
-        if ([r[@"requireSerial"] boolValue] && !hasSerial) continue;   // 必须有商品序号才点
-        if ([r[@"forbidSerial"]  boolValue] &&  hasSerial) continue;   // 没商品序号才触发
+        if ([r[@"requireSerial"] boolValue] && !hasSerial && !self.didAddGoods) continue; // 必须有商品序号或已确认加好才点
+        if ([r[@"forbidSerial"]  boolValue] && (hasSerial || self.didAddGoods)) continue; // 没商品序号且未确认加好才触发
         NSString *tag = r[@"tag"];
+        // 商品加好后 irreversible：绝不再点「添加商品 / 直播商品集 / 选商品集圆圈 / 全部添加」
+        if (self.didAddGoods && [@[@"choose_add", @"goods_set", @"pick_dot", @"add_all"] containsObject:tag]) continue;
         NSDate *last = self.ruleLastRun[tag];
         double cd = r[@"cooldown"] ? [r[@"cooldown"] doubleValue] : 6.0;
         if (last && [now timeIntervalSinceDate:last] < cd) continue;
@@ -1499,7 +1573,14 @@ static void SNWriteLog(NSString *line) {
         self.stuckRecoverCount = 0;
         self.ruleLastRun[tag] = now;
         self.lastRuleTag = r[@"name"];
-        if (r[@"flagSet"])   [self.adaptiveFlags addObject:r[@"flagSet"]];
+        if (r[@"flagSet"]) {
+            [self.adaptiveFlags addObject:r[@"flagSet"]];
+            if ([r[@"flagSet"] isEqualToString:@"didAddGoods"]) {
+                self.didAddGoods = YES;
+                self.goodsAdded = YES;
+                SNWriteLog(@"【阶段推进】执行「%@」→ 商品已加好，本轮锁定不再重复添加商品", r[@"name"]);
+            }
+        }
         if (r[@"flagClear"]) [self.adaptiveFlags removeObject:r[@"flagClear"]];
         SNWriteLog([NSString stringWithFormat:@"自适应「%@」→ (%.0f,%.0f)", r[@"name"], p.x, p.y]);
         [self updateOverlayWithText:nil];
@@ -1527,7 +1608,11 @@ static void SNWriteLog(NSString *line) {
         // 智能寻点兜底：规则没覆盖到的页面，只要认出明确动作词就自动点（低误伤词表）
         // 注意：不把「开启直播/开始直播/立即开播」放进来——开播必须等商品加好由规则13把关，
         // 否则商品还没加就会提前点开播（此前日志里就是这个原因反复点空）。
-        NSArray *smartWords = @[@"全部添加", @"添加商品", @"直播商品集", @"TikTok Shop", @"完成"];
+        // 商品加好后绝不能再触发「全部添加/添加商品/直播商品集」（会掉回死循环），
+        // 此时只智能找「完成」收敛到开播。
+        NSArray *smartWords = self.didAddGoods
+            ? @[@"完成"]
+            : @[@"全部添加", @"添加商品", @"直播商品集", @"TikTok Shop", @"完成"];
         for (NSString *kw in smartWords) {
             CGPoint sp;
             if ([self items:items hitKeyword:@[kw] size:size tapX:0.5 minY:0.10 maxY:0.98 point:&sp]) {
@@ -1548,6 +1633,8 @@ static void SNWriteLog(NSString *line) {
     self.adaptiveMode = YES;
     self.chain = @[@{ @"adaptive": @YES }];   // 占位：让 chainActive=YES 触发全屏 OCR
     self.adaptiveFlags = [NSMutableSet set];
+    self.didAddGoods = NO;
+    self.snStage = 0;
     self.ruleLastRun = [NSMutableDictionary dictionary];
     self.lastRuleTag = @"等待识别页面";
     self.stepEnterTime = [NSDate date];
@@ -2015,6 +2102,29 @@ static void SNWriteLog(NSString *line) {
     return NO;
 }
 
+// 「选择直播商品 / 一口价」页是否已加好商品（不依赖商品序号 1 2 3 4）。
+// 1220 日志实证：已加好商品的页面 OCR 是「商品 脚本 | 团购 | 砍价 | 公告板 | 更多 |
+// 含商品推介的直播仅对年满18周岁的观众开放 | 一口价 直播拍卖 | 4.71已售出2735件 |
+// ＄299.00 | $69.00 | ＋添加商品 | 完成」——没有「选择直播商品」字样，商品卡也没序号，
+// 而是价格 +「已售出 N 件」。旧版只认序号 1 2 3 4，导致把已加商品的页当成没商品，
+// 疯狂重复点「＋添加商品」陷入死循环。用「价格/已售出」+「本页特征词」准确识别。
+- (BOOL)hasGoodsOnPickPanel:(NSArray<NSDictionary *> *)items joined:(NSString *)joined {
+    BOOL onPickPanel = [self text:joined containsAny:@[@"一口价", @"商品 脚本", @"选择直播商品",
+                                                       @"团购", @"公告板", @"含商品推介的直播",
+                                                       @"直播拍卖"]];
+    if (!onPickPanel) return NO;
+    for (NSDictionary *item in items) {
+        NSString *t = item[@"text"] ?: @"";
+        if ([t containsString:@"已售出"] || [t containsString:@"＄"] ||
+            [t containsString:@"$"] || [t containsString:@"￥"]) {
+            return YES;
+        }
+    }
+    // 兜底：整串识别里出现「已售出N件」
+    if ([joined containsString:@"已售出"]) return YES;
+    return NO;
+}
+
 - (BOOL)canTap {
     if (!self.lastTapTime) return YES;
     return [[NSDate date] timeIntervalSinceDate:self.lastTapTime] >= kSNTapGap;
@@ -2162,7 +2272,8 @@ static void SNWriteLog(NSString *line) {
     NSArray *liveWords = @[@"我们正在通知观众", @"你已开始直播", @"感谢参与 LIVE", @"感謝參與 LIVE",
                            @"继续加油", @"繼續加油", @"以嘉宾身份加入", @"以嘉賓身份加入",
                            @"礼物展馆", @"禮物展館", @"每日排行榜", @"人气直播", @"人氣直播",
-                           @"总观看次数", @"總觀看次數", @"结束直播？分享你的直播", @"結束直播？分享你的直播"];
+                           @"总观看次数", @"總觀看次數", @"结束直播？分享你的直播", @"結束直播？分享你的直播",
+                           @"欢迎使用 TikTok 直播", @"主播必须年满", @"主播必领年满", @"LIVE FEST"];
     if (![self text:joined containsAny:liveWords]) return NO;
     // 排除直播总结页（总结页也含「观众/送礼者/新粉丝」，不能误判成还在直播中）
     NSArray *summaryWords = @[@"太棒了", @"向 Livo 提问", @"自动规划下场直播", @"直播总结", @"LIVE summary"];
@@ -2240,8 +2351,10 @@ static void SNWriteLog(NSString *line) {
 
     // 1.5) 直播间识别守卫：只要自适应开播过程中已进入直播间（哪怕是蒙进/误触/手动推进的），
     //      立刻停手、锁定下播与讲解，绝不让规则表继续把直播间当开播准备页乱点。
-    //      仅在 adaptiveMode 且不在下播链时触发，避免干扰正常关播流程或重复重置倒计时。
-    if (self.adaptiveMode && self.chain.count == 0 && [self isLiveRoomScreen:joined]) {
+    //      注意：自适应模式 self.chain 被设为占位数组(@{adaptive:@YES})，count==1 而非 0，
+    //      旧版加的 chain.count==0 条件导致这条守卫永远不触发（进直播间后不下播不讲解还乱点）。
+    //      下播链执行时 adaptiveMode 必为 NO，故只判 adaptiveMode 即可，不会干扰关播。
+    if (self.adaptiveMode && [self isLiveRoomScreen:joined]) {
         [self enterLiveSessionWithReason:@"识别到已在直播间"];
         return;
     }
@@ -3130,24 +3243,36 @@ static void SNWriteLog(NSString *line) {
 %hook UIApplication
 - (void)sendEvent:(UIEvent *)event {
     SNAutomationEngine *eng = nil;
-    NSMutableArray *spies = nil;
+    NSMutableArray *endedTouches = nil;
     @try {
         eng = [SNAutomationEngine shared];
         if (eng.touchSpyMode) {
             NSSet *all = event.allTouches;
+            if (!all.count) {
+                // 某些 iOS 版本 sendEvent 里 allTouches 可能为空，补私有键兜底
+                id fallback = [event valueForKey:@"_touches"];
+                if ([fallback isKindOfClass:[NSSet class]]) all = fallback;
+            }
             for (UITouch *t in all) {
+                if (![t isKindOfClass:[UITouch class]]) continue;
                 if (objc_getAssociatedObject(t, &kSNSyntheticKey)) continue;  // 跳过程序合成的
                 UITouchPhase ph = t.phase;
                 if (ph == UITouchPhaseBegan || ph == UITouchPhaseEnded) {
-                    if (!spies) spies = [NSMutableArray array];
-                    [spies addObject:@[t, @(ph)]];
+                    // 在 %orig 前直接记命中链，避免分发后 phase/视图变化漏记
+                    [eng spyLogTouch:t phase:ph afterEvent:NO];
+                    if (ph == UITouchPhaseEnded) {
+                        if (!endedTouches) endedTouches = [NSMutableArray array];
+                        [endedTouches addObject:t];
+                    }
                 }
             }
         }
-    } @catch (NSException *e) {}
+    } @catch (NSException *e) {
+        SNWriteLog([@"触摸透视钩子异常: " stringByAppendingString:e.reason]);
+    }
     %orig;
-    for (NSArray *pair in spies) {
-        @try { [eng spyLogTouch:pair[0] phase:(UITouchPhase)[pair[1] integerValue]]; } @catch (NSException *e) {}
+    for (UITouch *t in endedTouches) {
+        @try { [eng spyLogTouch:t phase:UITouchPhaseEnded afterEvent:YES]; } @catch (NSException *e) {}
     }
 }
 %end
