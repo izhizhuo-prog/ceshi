@@ -69,25 +69,48 @@ static SEL snHIDEnqueueSel = NULL;
 static uint32_t snHIDCallbackID = 0;
 static NSInteger snHIDTapCount = 0;
 
+static void SNWriteLog(NSString *line);  // 前向声明，供启动期 HID 符号自检打诊断
+
+// 多路径取符号：优先全局符号表 RTLD_DEFAULT（这些 C 符号常已被系统库加载），
+// 找不到再退回 dlopen 指定 framework 的句柄，避免单一路径失败导致整条通道作废。
+static void *SNSymbolLookup(void *rtld, void *handle, const char *name) {
+    void *p = dlsym(rtld, name);
+    if (!p && handle) p = dlsym(handle, name);
+    return p;
+}
+
 static BOOL SNInitHIDSymbols(void) {
     if (snHIDSymbolReady) return YES;
     void *io = dlopen("/System/Library/Frameworks/IOKit.framework/IOKit", RTLD_NOW);
     void *bb = dlopen("/System/Library/PrivateFrameworks/BackBoardServices.framework/BackBoardServices", RTLD_NOW);
-    if (!io || !bb) return NO;
-    snHIDCreateDigitizerEvent       = (SNHIDCreateDigitizerEventFn)dlsym(io, "IOHIDEventCreateDigitizerEvent");
-    snHIDCreateDigitizerFingerEvent = (SNHIDCreateDigitizerFingerEventFn)dlsym(io, "IOHIDEventCreateDigitizerFingerEvent");
-    snHIDAppendEvent                = (SNHIDAppendEventFn)dlsym(io, "IOHIDEventAppendEvent");
-    snHIDSetIntegerValue            = (SNHIDSetIntegerValueFn)dlsym(io, "IOHIDEventSetIntegerValue");
-    snHIDSetFloatValue              = (SNHIDSetFloatValueFn)dlsym(io, "IOHIDEventSetFloatValue");
-    snBKSHIDEventSetDigitizerInfo   = (SNBKSHIDEventSetDigitizerInfoFn)dlsym(bb, "BKSHIDEventSetDigitizerInfo");
-    // 不同 iOS 版本私有入队选择器可能是 _enqueueHIDEvent: 或 _sendHIDEvent:，自动探测
+    snHIDCreateDigitizerEvent       = (SNHIDCreateDigitizerEventFn)SNSymbolLookup(RTLD_DEFAULT, io, "IOHIDEventCreateDigitizerEvent");
+    snHIDCreateDigitizerFingerEvent = (SNHIDCreateDigitizerFingerEventFn)SNSymbolLookup(RTLD_DEFAULT, io, "IOHIDEventCreateDigitizerFingerEvent");
+    snHIDAppendEvent                = (SNHIDAppendEventFn)SNSymbolLookup(RTLD_DEFAULT, io, "IOHIDEventAppendEvent");
+    snHIDSetIntegerValue            = (SNHIDSetIntegerValueFn)SNSymbolLookup(RTLD_DEFAULT, io, "IOHIDEventSetIntegerValue");
+    snHIDSetFloatValue              = (SNHIDSetFloatValueFn)SNSymbolLookup(RTLD_DEFAULT, io, "IOHIDEventSetFloatValue");
+    snBKSHIDEventSetDigitizerInfo   = (SNBKSHIDEventSetDigitizerInfoFn)SNSymbolLookup(RTLD_DEFAULT, bb, "BKSHIDEventSetDigitizerInfo");
+    // v1224 修复 v1223 致命 bug：_enqueueHIDEvent:/_sendHIDEvent: 是 UIApplication 的
+    // 实例方法，必须向 sharedApplication 实例查 respondsToSelector；向类对象查询恒为 NO！
+    UIApplication *app = [UIApplication sharedApplication];
     SEL enq = NSSelectorFromString(@"_enqueueHIDEvent:");
-    if (![UIApplication respondsToSelector:enq]) enq = NSSelectorFromString(@"_sendHIDEvent:");
-    if (![UIApplication respondsToSelector:enq]) enq = NULL;
+    if (![app respondsToSelector:enq]) enq = NSSelectorFromString(@"_sendHIDEvent:");
+    if (![app respondsToSelector:enq]) enq = NULL;
     snHIDEnqueueSel = enq;
+    // 核心必需项：5 个 IOKit digitizer 函数 + UIApplication 实例入队方法。
+    // BKSHIDEventSetDigitizerInfo 作为可选增强（取不到也照常 enqueue，只是少了 contextID 配置）。
     snHIDSymbolReady = snHIDCreateDigitizerEvent && snHIDCreateDigitizerFingerEvent &&
                        snHIDAppendEvent && snHIDSetIntegerValue && snHIDSetFloatValue &&
-                       snBKSHIDEventSetDigitizerInfo && snHIDEnqueueSel != NULL;
+                       snHIDEnqueueSel != NULL;
+    SNWriteLog([NSString stringWithFormat:@"【HID符号自检】io=%@ bb=%@ create=%@ finger=%@ append=%@ setInt=%@ setFloat=%@ bks=%@ enq=%@ → %@",
+        io ? @"OK" : @"NULL", bb ? @"OK" : @"NULL",
+        snHIDCreateDigitizerEvent ? @"OK" : @"NULL",
+        snHIDCreateDigitizerFingerEvent ? @"OK" : @"NULL",
+        snHIDAppendEvent ? @"OK" : @"NULL",
+        snHIDSetIntegerValue ? @"OK" : @"NULL",
+        snHIDSetFloatValue ? @"OK" : @"NULL",
+        snBKSHIDEventSetDigitizerInfo ? @"OK" : @"NULL",
+        enq ? NSStringFromSelector(enq) : @"NULL",
+        snHIDSymbolReady ? @"就绪" : @"不可用"]);
     return snHIDSymbolReady;
 }
 
@@ -124,7 +147,7 @@ static BOOL SNPostHIDDigitizerEvent(SNHIDEventRef ev, UIWindow *win) {
         id cid = [win valueForKey:@"_contextId"];
         if ([cid respondsToSelector:@selector(unsignedIntValue)]) ctx = (uint32_t)[cid unsignedIntValue];
     } @catch (NSException *e) {}
-    snBKSHIDEventSetDigitizerInfo(ev, ctx, 0, 0, NULL, 0, 0);
+    if (snBKSHIDEventSetDigitizerInfo) snBKSHIDEventSetDigitizerInfo(ev, ctx, 0, 0, NULL, 0, 0);
     if (!snHIDEnqueueSel) return NO;
     ((void (*)(id, SEL, void *))objc_msgSend)([UIApplication sharedApplication], snHIDEnqueueSel, (void *)ev);
     return YES;
@@ -457,7 +480,7 @@ static void SNWriteLog(NSString *line) {
                                                userInfo:nil repeats:YES];
     NSInteger dylibCnt = SNSimnoteDylibCount();
     BOOL hidOK = SNInitHIDSymbols();
-    SNWriteLog([NSString stringWithFormat:@"【v1223 新版·底层IOHIDEvent真实触摸注入】启动：默认 %.0f 分钟后下播、下播后 1~5 分随机循环开播、共 %ld 次，点「一键开播」开始%@",
+    SNWriteLog([NSString stringWithFormat:@"【v1224 新版·底层IOHIDEvent真实触摸注入·修复实例方法自检】启动：默认 %.0f 分钟后下播、下播后 1~5 分随机循环开播、共 %ld 次，点「一键开播」开始%@",
                 [self defaultCloseTotalMin], (long)self.loopLeft, self.fused ? @"（当前已熔断）" : @""]);
     SNWriteLog(hidOK
         ? @"【HID真实触摸通道就绪】点击改用系统级 IOHIDEvent，iOS 自行生成真实 UITouch，可过 Lynx 底层校验；每步点击会打「HID真实触摸已发」"
@@ -519,7 +542,7 @@ static void SNWriteLog(NSString *line) {
     // 左上角标题（带版本号水印，方便肉眼确认装的是不是最新版）
     UILabel *title = [[UILabel alloc] init];
     title.tag = 100;
-    title.text = @"一键开播 · 定时下播  v1223";
+    title.text = @"一键开播 · 定时下播  v1224";
     title.font = [UIFont boldSystemFontOfSize:14];
     title.textColor = [UIColor colorWithRed:0.35 green:0.38 blue:0.44 alpha:1];
     [panel addSubview:title];
@@ -1316,8 +1339,8 @@ static void SNWriteLog(NSString *line) {
     // 用户不用发日志、看一眼右上角就能确认是否只剩 1 份新版在运行。
     NSInteger dc = SNSimnoteDylibCount();
     NSString *prefix = dc > 1
-        ? [NSString stringWithFormat:@"⚠%ld份 v1223 ", (long)dc]
-        : @"v1223 ";
+        ? [NSString stringWithFormat:@"⚠%ld份 v1224 ", (long)dc]
+        : @"v1224 ";
     NSString *txt = [prefix stringByAppendingString:[self miniStatusText]];
     if (![txt isEqualToString:[self.iconBtn titleForState:UIControlStateNormal]]) {
         [self.iconBtn setTitle:txt forState:UIControlStateNormal];
