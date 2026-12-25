@@ -321,7 +321,7 @@ static void SNWriteLog(NSString *line) {
     self.timer = [NSTimer scheduledTimerWithTimeInterval:kSNHeartbeat
                                                  target:self selector:@selector(scanOnce)
                                                userInfo:nil repeats:YES];
-    SNWriteLog([NSString stringWithFormat:@"【v1155 新版·驱动识别器】启动：默认 %.0f 分钟后下播、下播后 1~5 分随机循环开播、共 %ld 次，点「一键开播」开始%@",
+    SNWriteLog([NSString stringWithFormat:@"【v1208 新版·跳过滚动识别器】启动：默认 %.0f 分钟后下播、下播后 1~5 分随机循环开播、共 %ld 次，点「一键开播」开始%@",
                 [self defaultCloseTotalMin], (long)self.loopLeft, self.fused ? @"（当前已熔断）" : @""]);
 }
 
@@ -374,7 +374,7 @@ static void SNWriteLog(NSString *line) {
     // 左上角标题（带版本号水印，方便肉眼确认装的是不是最新版）
     UILabel *title = [[UILabel alloc] init];
     title.tag = 100;
-    title.text = @"一键开播 · 定时下播  v1155";
+    title.text = @"一键开播 · 定时下播  v1208";
     title.font = [UIFont boldSystemFontOfSize:14];
     title.textColor = [UIColor colorWithRed:0.35 green:0.38 blue:0.44 alpha:1];
     [panel addSubview:title];
@@ -2846,6 +2846,13 @@ static void SNWriteLog(NSString *line) {
                 if (!g.enabled) continue;
                 if (g.state == UIGestureRecognizerStateBegan ||
                     g.state == UIGestureRecognizerStateChanged) continue;
+                // 1205 日志：滚动容器（LynxListContainerView）挂着 UIScrollView 内建识别器，
+                // 驱动它们“成功”只是滚动条长按，会提前收手导致真正接点击的
+                // LynxTouchHandler（更深一层）永远轮不到——一律跳过。
+                NSString *gcls = NSStringFromClass(g.class);
+                if ([gcls containsString:@"UIScrollView"] ||
+                    [gcls containsString:@"UIDragAutoScroll"] ||
+                    [gcls containsString:@"UIHover"]) continue;
                 NSInteger tid = (NSInteger)(arc4random_uniform(100000) + 1);
                 double t0 = NSProcessInfo.processInfo.systemUptime;
                 UITouch *gt = [self snTouchAt:point inWindow:win view:hit
@@ -3053,6 +3060,11 @@ static void SNWriteLog(NSString *line) {
                     if (!g.enabled) continue;
                     if (g.state == UIGestureRecognizerStateBegan ||
                         g.state == UIGestureRecognizerStateChanged) continue;
+                    // 与通用引擎一致：跳过滚动容器内建识别器，直奔真正接点击的
+                    NSString *gcls3 = NSStringFromClass(g.class);
+                    if ([gcls3 containsString:@"UIScrollView"] ||
+                        [gcls3 containsString:@"UIDragAutoScroll"] ||
+                        [gcls3 containsString:@"UIHover"]) continue;
                     NSInteger tid2 = (NSInteger)(arc4random_uniform(100000) + 1);
                     double t0 = NSProcessInfo.processInfo.systemUptime;
                     UITouch *gt = [self snTouchAt:point inWindow:win view:hit
