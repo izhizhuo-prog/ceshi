@@ -283,6 +283,7 @@ static void SNWriteLog(NSString *line) {
 @property (nonatomic, copy)   NSString *lastPageInfo;       // 诊断：当前处于哪一页（页面库匹配）
 @property (nonatomic, strong) UIButton *collectBtn;         // 面板「页面采集开关」
 @property (nonatomic, assign) BOOL     touchSpyMode;        // YES=触摸透视：记录真实手指触摸的命中链/手势/状态（只记不点）
+@property (nonatomic, strong) NSDictionary *realTouchTemplate; // 真实手指 UITouch 的全部私有字段快照（用于克隆完整触摸结构，骗过 Lynx 引擎）
 @property (nonatomic, strong) UIButton *spyBtn;             // 面板「触摸透视开关」
 @property (nonatomic, strong) UIButton *exportBtn;          // 日志窗口「导出日志」
 + (instancetype)shared;
@@ -293,6 +294,7 @@ static void SNWriteLog(NSString *line) {
 - (BOOL)snTapCollectionCellAtPoint:(CGPoint)point inWindow:(UIWindow *)win hit:(UIView *)hit;
 - (BOOL)snTapLynxAtPoint:(CGPoint)point inWindow:(UIWindow *)win hit:(UIView *)hit;
 - (BOOL)snTapSetDotAtPoint:(CGPoint)point inWindow:(UIWindow *)win driveLynx:(BOOL)driveLynx;
+- (void)captureRealTouchTemplate:(UITouch *)t;
 - (BOOL)isLiveRoomScreen:(NSString *)joined;
 - (void)enterLiveSessionWithReason:(NSString *)reason;
 - (void)toggleTouchSpyMode;
@@ -340,7 +342,7 @@ static void SNWriteLog(NSString *line) {
                                                  target:self selector:@selector(scanOnce)
                                                userInfo:nil repeats:YES];
     NSInteger dylibCnt = SNSimnoteDylibCount();
-    SNWriteLog([NSString stringWithFormat:@"【v1220 新版·圆圈坐标再校准+辅助激活+重复注入自检】启动：默认 %.0f 分钟后下播、下播后 1~5 分随机循环开播、共 %ld 次，点「一键开播」开始%@",
+    SNWriteLog([NSString stringWithFormat:@"【v1221 新版·圆圈坐标再校准+辅助激活+重复注入自检】启动：默认 %.0f 分钟后下播、下播后 1~5 分随机循环开播、共 %ld 次，点「一键开播」开始%@",
                 [self defaultCloseTotalMin], (long)self.loopLeft, self.fused ? @"（当前已熔断）" : @""]);
     if (dylibCnt > 1) {
         SNWriteLog([NSString stringWithFormat:@"⚠️【重复注入警告】检测到进程内加载了 %ld 份 simnote dylib！旧版会抢着点击导致新版改动全部无效，请到 TrollFools 把 TikTok 里所有 simnote 注入全部移除，只重新注入这 1 份最新版，再彻底杀掉 TikTok 后台重开",
@@ -399,7 +401,7 @@ static void SNWriteLog(NSString *line) {
     // 左上角标题（带版本号水印，方便肉眼确认装的是不是最新版）
     UILabel *title = [[UILabel alloc] init];
     title.tag = 100;
-    title.text = @"一键开播 · 定时下播  v1220";
+    title.text = @"一键开播 · 定时下播  v1221";
     title.font = [UIFont boldSystemFontOfSize:14];
     title.textColor = [UIColor colorWithRed:0.35 green:0.38 blue:0.44 alpha:1];
     [panel addSubview:title];
@@ -1196,8 +1198,8 @@ static void SNWriteLog(NSString *line) {
     // 用户不用发日志、看一眼右上角就能确认是否只剩 1 份新版在运行。
     NSInteger dc = SNSimnoteDylibCount();
     NSString *prefix = dc > 1
-        ? [NSString stringWithFormat:@"⚠%ld份 v1220 ", (long)dc]
-        : @"v1220 ";
+        ? [NSString stringWithFormat:@"⚠%ld份 v1221 ", (long)dc]
+        : @"v1221 ";
     NSString *txt = [prefix stringByAppendingString:[self miniStatusText]];
     if (![txt isEqualToString:[self.iconBtn titleForState:UIControlStateNormal]]) {
         [self.iconBtn setTitle:txt forState:UIControlStateNormal];
@@ -2695,12 +2697,59 @@ static void SNWriteLog(NSString *line) {
 
 // 构造合成 UITouch：补全 _touchIdentifier 等私有字段，尽量贴近系统真实触摸，
 // 否则 TikTok 底部「直播」这类靠手势识别器的自定义 view 会不认合成触摸。
+// 抓取真实手指 UITouch 的全部私有字段快照：遍历 UITouch 所有 ivar，
+// 对象类型 retain、值类型用 NSValue 包装，供后续克隆出结构完整的合成触摸。
+// 根因：圆圈命中链 L0~L7 全是 UILynxView、无任何手势识别器，靠 Lynx 引擎读
+// UITouch 底层字段（压力/时间戳/_path/_touchLocation 等）做 hit-test；
+// 旧版 [[UITouch alloc] init] 只填 8 个字段，Lynx 读其它 ivar 拿到空值直接丢弃。
+- (void)captureRealTouchTemplate:(UITouch *)t {
+    if (!t) return;
+    NSMutableDictionary *snap = [NSMutableDictionary dictionary];
+    unsigned int count = 0;
+    Ivar *ivars = class_copyIvarList([UITouch class], &count);
+    for (unsigned int i = 0; i < count; i++) {
+        const char *name = ivar_getName(ivars[i]);
+        const char *enc  = ivar_getTypeEncoding(ivars[i]);
+        if (!name || !enc) continue;
+        NSString *key = [NSString stringWithUTF8String:name];
+        @try {
+            if (enc[0] == '@') {
+                id obj = object_getIvar(t, ivars[i]);
+                if (obj) snap[key] = obj;
+            } else {
+                // 值类型（CGPoint/CGRect/double/NSInteger 等）用 KVC valueForKey 读出 NSValue/NSNumber
+                id val = [t valueForKey:key];
+                if (val) snap[key] = val;
+            }
+        } @catch (NSException *e) {}
+    }
+    free(ivars);
+    if (snap.count) {
+        self.realTouchTemplate = snap;
+        SNWriteLog([NSString stringWithFormat:@"【真实触摸模板已学习】捕获 %lu 个 UITouch 字段，之后合成点击将克隆完整真实触摸结构",
+                    (unsigned long)snap.count]);
+    }
+}
+
 - (UITouch *)snTouchAt:(CGPoint)point
               inWindow:(UIWindow *)win
                   view:(UIView *)hit
                  phase:(UITouchPhase)phase
             identifier:(NSInteger)tid {
     UITouch *touch = [[UITouch alloc] init];
+    // 优先克隆真实手指触摸的「值类型」底层字段（force/角度/半径/触摸类型/精度等），
+    // 这些是 Lynx 引擎读 UITouch 底层 ivar 时需要的完整结构；对象指针一律跳过避免副作用。
+    NSDictionary *tpl = self.realTouchTemplate;
+    if (tpl.count) {
+        for (NSString *k in tpl) {
+            id v = tpl[k];
+            if (![v isKindOfClass:[NSValue class]] && ![v isKindOfClass:[NSNumber class]]) continue;
+            // 坐标类字段下面按本次落点覆盖，不继承真实模板的旧坐标
+            if ([k containsString:@"ocation"] || [k containsString:@"osition"] ||
+                [k containsString:@"_phase"] || [k containsString:@"timestamp"]) continue;
+            @try { [touch setValue:v forKey:k]; } @catch (NSException *e) {}
+        }
+    }
     NSDictionary *kv = @{
         @"_window": win,
         @"_view": hit,
@@ -3553,16 +3602,20 @@ static void SNWriteLog(NSString *line) {
     NSMutableArray *endedTouches = nil;
     @try {
         eng = [SNAutomationEngine shared];
-        if (eng.touchSpyMode) {
-            NSSet *all = event.allTouches;
-            if (!all.count) {
-                // 某些 iOS 版本 sendEvent 里 allTouches 可能为空，补私有键兜底
-                id fallback = [event valueForKey:@"_touches"];
-                if ([fallback isKindOfClass:[NSSet class]]) all = fallback;
+        NSSet *all = event.allTouches;
+        if (!all.count) {
+            id fallback = [event valueForKey:@"_touches"];
+            if ([fallback isKindOfClass:[NSSet class]]) all = fallback;
+        }
+        for (UITouch *t in all) {
+            if (![t isKindOfClass:[UITouch class]]) continue;
+            if (objc_getAssociatedObject(t, &kSNSyntheticKey)) continue;  // 跳过程序合成的
+            // 抓取真实手指 UITouch 的全部字段快照（治本：克隆真实触摸结构骗过 Lynx）。
+            // 只需随手点一次屏幕即可学到，之后合成点击都基于这份完整模板。
+            if (!eng.realTouchTemplate && t.phase == UITouchPhaseBegan) {
+                [eng captureRealTouchTemplate:t];
             }
-            for (UITouch *t in all) {
-                if (![t isKindOfClass:[UITouch class]]) continue;
-                if (objc_getAssociatedObject(t, &kSNSyntheticKey)) continue;  // 跳过程序合成的
+            if (eng.touchSpyMode) {
                 UITouchPhase ph = t.phase;
                 if (ph == UITouchPhaseBegan || ph == UITouchPhaseEnded) {
                     // 在 %orig 前直接记命中链，避免分发后 phase/视图变化漏记
