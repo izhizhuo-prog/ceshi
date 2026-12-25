@@ -272,6 +272,8 @@ static void SNWriteLog(NSString *line) {
 - (BOOL)snFireBottomLiveGestureInWindow:(UIWindow *)win;
 - (BOOL)snTapCollectionCellAtPoint:(CGPoint)point inWindow:(UIWindow *)win hit:(UIView *)hit;
 - (BOOL)snTapLynxAtPoint:(CGPoint)point inWindow:(UIWindow *)win hit:(UIView *)hit;
+- (BOOL)isLiveRoomScreen:(NSString *)joined;
+- (void)enterLiveSessionWithReason:(NSString *)reason;
 @end
 
 @implementation SNAutomationEngine
@@ -312,7 +314,7 @@ static void SNWriteLog(NSString *line) {
     self.timer = [NSTimer scheduledTimerWithTimeInterval:kSNHeartbeat
                                                  target:self selector:@selector(scanOnce)
                                                userInfo:nil repeats:YES];
-    SNWriteLog([NSString stringWithFormat:@"启动：默认 %.0f 分钟后下播、下播后 1~5 分随机循环开播、共 %ld 次，点「一键开播」开始%@",
+    SNWriteLog([NSString stringWithFormat:@"【v1132 新版】启动：默认 %.0f 分钟后下播、下播后 1~5 分随机循环开播、共 %ld 次，点「一键开播」开始%@",
                 [self defaultCloseTotalMin], (long)self.loopLeft, self.fused ? @"（当前已熔断）" : @""]);
 }
 
@@ -362,10 +364,10 @@ static void SNWriteLog(NSString *line) {
     [win addSubview:panel];
     self.panel = panel;
 
-    // 左上角标题
+    // 左上角标题（带版本号水印，方便肉眼确认装的是不是最新版）
     UILabel *title = [[UILabel alloc] init];
     title.tag = 100;
-    title.text = @"一键开播 · 定时下播";
+    title.text = @"一键开播 · 定时下播  v1132";
     title.font = [UIFont boldSystemFontOfSize:14];
     title.textColor = [UIColor colorWithRed:0.35 green:0.38 blue:0.44 alpha:1];
     [panel addSubview:title];
@@ -2071,6 +2073,45 @@ static void SNWriteLog(NSString *line) {
     }
 }
 
+// 直播间稳定特征识别：即使不是按规则13正常点「开启直播」进来的（例如误触/蒙进/手动帮忙），
+// 只要屏幕上出现直播间专属文字，就认定「已经开播」，立刻停手并接管下播+讲解，
+// 绝不让自适应规则继续把直播间当拍摄页/开播准备页乱点（此前会点到特效、点到结束直播）。
+- (BOOL)isLiveRoomScreen:(NSString *)joined {
+    NSArray *liveWords = @[@"我们正在通知观众", @"你已开始直播", @"感谢参与 LIVE", @"感謝參與 LIVE",
+                           @"继续加油", @"繼續加油", @"以嘉宾身份加入", @"以嘉賓身份加入",
+                           @"礼物展馆", @"禮物展館", @"每日排行榜", @"人气直播", @"人氣直播",
+                           @"总观看次数", @"總觀看次數", @"结束直播？分享你的直播", @"結束直播？分享你的直播"];
+    if (![self text:joined containsAny:liveWords]) return NO;
+    // 排除直播总结页（总结页也含「观众/送礼者/新粉丝」，不能误判成还在直播中）
+    NSArray *summaryWords = @[@"太棒了", @"向 Livo 提问", @"自动规划下场直播", @"直播总结", @"LIVE summary"];
+    if ([self text:joined containsAny:summaryWords]) return NO;
+    return YES;
+}
+
+// 进入直播状态：锁定下播时长、开始下播倒计时、安排首次商品讲解，并关闭自适应开播（停手）。
+// 自适应「蒙进直播间」与「规则13正常点开播」统一走这里，避免两处逻辑漂移。
+- (void)enterLiveSessionWithReason:(NSString *)reason {
+    self.adaptiveMode = NO;
+    self.adaptiveFlags = [NSMutableSet set];
+    self.ruleLastRun = [NSMutableDictionary dictionary];
+    self.stuckRecoverCount = 0;
+    self.lastAdaptiveTapTime = nil;
+    self.lastAdaptiveTapTag = nil;
+    self.lastTapOcrText = nil;
+    self.nextCloseMin = kSNTestMode ? kSNTestCloseMin : [self defaultCloseTotalMin];
+    self.cycleStart = [NSDate date];
+    self.nextFireDate = [self.cycleStart dateByAddingTimeInterval:self.nextCloseMin * 60.0];
+    self.nextIsClose = YES;
+    self.explainPhase = 0;
+    self.explainEnterTime = nil;
+    self.explainFirstDone = NO;
+    self.nextExplainDate = [[NSDate date] dateByAddingTimeInterval:kSNExplainDelay];
+    self.explainStatus = @"开播后即将点商品讲解";
+    SNWriteLog([NSString stringWithFormat:@"【%@】已开播并停手：%.0f 分钟后自动下播（循环剩 %ld 次）；%.0f 秒后首次商品讲解",
+                reason, self.nextCloseMin, (long)self.loopLeft, kSNExplainDelay]);
+    [self refreshPanelInfo];
+}
+
 - (void)handleItems:(NSArray<NSDictionary *> *)items text:(NSString *)joined size:(CGSize)size {
     if (self.fused) return;   // 熔断后什么都不做
 
@@ -2112,6 +2153,14 @@ static void SNWriteLog(NSString *line) {
             SNWriteLog(@"【违规下播】点X/确定后执行关播(开关+立即结束)，完成后熔断、循环停止");
         }
         [self refreshPanelInfo];
+        return;
+    }
+
+    // 1.5) 直播间识别守卫：只要自适应开播过程中已进入直播间（哪怕是蒙进/误触/手动推进的），
+    //      立刻停手、锁定下播与讲解，绝不让规则表继续把直播间当开播准备页乱点。
+    //      仅在 adaptiveMode 且不在下播链时触发，避免干扰正常关播流程或重复重置倒计时。
+    if (self.adaptiveMode && self.chain.count == 0 && [self isLiveRoomScreen:joined]) {
+        [self enterLiveSessionWithReason:@"识别到已在直播间"];
         return;
     }
 
@@ -2173,19 +2222,8 @@ static void SNWriteLog(NSString *line) {
         return;
     }
     if (wasAdaptiveOpen) {
-        // 开播成功 → 锁定本轮下播分钟（测试版固定 1 分钟；正式版含随机 40~50），开始下播倒计时
-        self.nextCloseMin = kSNTestMode ? kSNTestCloseMin : [self defaultCloseTotalMin];
-        self.cycleStart = [NSDate date];
-        self.nextFireDate = [self.cycleStart dateByAddingTimeInterval:self.nextCloseMin * 60.0];
-        self.nextIsClose = YES;
-        // 开播后马上执行一次「首次讲解」（延几秒防连续操作卡），之后按 explainGap 重复讲解
-        self.explainPhase = 0;
-        self.explainEnterTime = nil;
-        self.explainFirstDone = NO;   // 每轮开播第一次都按「首次讲解」(点讲解)
-        self.nextExplainDate = [[NSDate date] dateByAddingTimeInterval:kSNExplainDelay];
-        self.explainStatus = @"开播后即将点商品讲解";
-        SNWriteLog([NSString stringWithFormat:@"开播成功，%.0f 分钟后自动下播（循环剩 %ld 次）；%.0f 秒后执行首次商品讲解",
-                    self.nextCloseMin, (long)self.loopLeft, kSNExplainDelay]);
+        // 开播成功 → 统一进入直播状态（锁定本轮下播分钟、开始倒计时、安排首次讲解）
+        [self enterLiveSessionWithReason:@"自适应点开播成功"];
     } else {
         // 下播完成 → 清讲解状态，循环次数减 1，若还有次数则等（测试版 30 秒 / 正式版 1~5 分）再开播
         [self resetExplainState];
@@ -2468,73 +2506,104 @@ static void SNWriteLog(NSString *line) {
     return NO;
 }
 
-// 字节 Lynx 动态化页面（LynxTextView / UILynxView 等，常见于 TikTok Shop 商品选择页）：
-// 不走 UIControl、不挂手势 target、也不是 UICollectionView，触摸由最外层 UILynxView
-// 重写 touchesBegan/Moved/Ended:withEvent: 接收后交给 Lynx 引擎自行 hit-test。
-// 合成触摸要点通它：_view 要指向最外层 UILynxView（Lynx 用它做坐标映射）、
-// phase 时序要完整、_timestamp 要递增。四种变体随 self.tapStrategy 自动轮换，
-// 一次不成自动换下一种，真正「会尝试」。
+// 字节 Lynx 动态化页面（LynxTextView / UILynxView / HybridLynxView，常见于商品选择页）：
+// 不走 UIControl、不挂手势 target、也不是 UICollectionView，触摸由 Lynx 引擎自行 hit-test。
+// 1126 日志确认旧实现两个 bug：①策略轮换 0→3→1→2 对 5 取模永远到不了 4，
+//   accessibilityActivate 从没执行；②Began/Moved/Ended 用了三个不同 UITouch 对象且缺 _path，
+//   手势系统要求同一个 touch 改 phase，故 Lynx 不认。
+// 现在每次点击依次走两条最可靠通路：A 辅助功能激活（自研渲染引擎外部激活标准方式），
+//   B 单 UITouch 复用 + _path 响应链 + 递增 timestamp 的完整触摸，经 sendEvent 系统分发。
 - (BOOL)snTapLynxAtPoint:(CGPoint)point
                 inWindow:(UIWindow *)win
                     hit:(UIView *)hit {
     if (!hit) return NO;
     UIView *v = hit;
     UIView *lynxRoot = nil;
+    NSMutableArray *chain = [NSMutableArray array];
     while (v) {
-        if ([NSStringFromClass(v.class) containsString:@"Lynx"]) lynxRoot = v; // 取最外层
+        [chain addObject:v];
+        NSString *cn = NSStringFromClass(v.class);
+        if ([cn containsString:@"Lynx"] && !lynxRoot) lynxRoot = v; // 最近的 Lynx 容器
         v = v.superview;
     }
     if (!lynxRoot) return NO;
+
+    // A) 辅助功能激活（自研渲染引擎最可靠的外部激活，等价于 VoiceOver 双击）：
+    //    Lynx/RN 可点按钮常是 UIAccessibilityElement 对象(非 UIView)，存在容器
+    //    accessibilityElements 里并带 accessibilityFrame。优先找 frame 覆盖落点的元素激活。
+    for (UIView *a in chain) {
+        NSArray *axEls = nil;
+        @try { axEls = a.accessibilityElements; } @catch (NSException *e) {}
+        for (id el in axEls) {
+            if (![el respondsToSelector:@selector(accessibilityActivate)]) continue;
+            CGRect af = CGRectZero;
+            @try { af = [el accessibilityFrame]; } @catch (NSException *e) {}
+            // 元素 frame 包含落点（坐标同屏时）或离落点很近才激活，避免误触其它按钮
+            BOOL inFrame = !CGRectIsEmpty(af) && CGRectContainsPoint(af, point);
+            if (!inFrame) continue;
+            BOOL act = NO;
+            @try { act = [el accessibilityActivate]; } @catch (NSException *e) {}
+            if (act) {
+                SNWriteLog([NSString stringWithFormat:@"通用点击·Lynx辅助元素激活: %@ on %@",
+                            NSStringFromClass([el class]), NSStringFromClass(a.class)]);
+                return YES;
+            }
+        }
+    }
+    // A2) 命中链 UIView 自身作为 accessibilityElement 的激活
+    for (UIView *a in chain) {
+        if (a.isAccessibilityElement &&
+            [a respondsToSelector:@selector(accessibilityActivate)]) {
+            BOOL act = NO;
+            @try { act = [a accessibilityActivate]; } @catch (NSException *e) {}
+            if (act) {
+                SNWriteLog([NSString stringWithFormat:@"通用点击·Lynx辅助功能激活: %@", NSStringFromClass(a.class)]);
+                return YES;
+            }
+        }
+    }
+
+    // B) 完整合成触摸：同一个 UITouch 对象从 Began→Moved→Ended 改 phase，补 _path 响应链
     NSInteger tid = (NSInteger)(arc4random_uniform(100000) + 1);
     double t0 = NSProcessInfo.processInfo.systemUptime;
-    // 变体4：iOS 辅助功能激活（Lynx/Flutter/RN 自研引擎通常实现 accessibilityActivate）
-    NSInteger variant = self.tapStrategy % 5;
-    if (variant == 4) {
-        BOOL act = NO;
-        UIView *a = hit;
-        while (a && a != lynxRoot.superview) {
-            if ([a respondsToSelector:@selector(accessibilityActivate)] && a.isAccessibilityElement) {
-                @try { act = [a accessibilityActivate]; } @catch (NSException *e) {}
-                if (act) break;
-            }
-            a = a.superview;
+    UITouch *touch = [self snTouchAt:point inWindow:win view:hit
+                               phase:UITouchPhaseBegan identifier:tid];
+    NSArray *touchPath = [[chain reverseObjectEnumerator] allObjects]; // window → ... → hit
+    @try { [touch setValue:touchPath forKey:@"_path"]; } @catch (NSException *e) {}
+    @try { [touch setValue:@(YES) forKey:@"_isTap"]; } @catch (NSException *e) {}
+    [touch setValue:@(t0) forKey:@"_timestamp"];
+    NSSet *touches = [NSSet setWithObject:touch];
+    UIEvent *event = [self snEventWithTouches:touches inWindow:win];
+    @try { [event setValue:@{ NSStringFromClass(hit.class): touches } forKey:@"_touchesForView"]; } @catch (NSException *e) {}
+
+    [[UIApplication sharedApplication] sendEvent:event];   // Began
+    [touch setValue:@(UITouchPhaseMoved) forKey:@"_phase"];
+    [touch setValue:@(t0 + 0.03) forKey:@"_timestamp"];
+    [[UIApplication sharedApplication] sendEvent:event];   // Moved
+    [touch setValue:@(UITouchPhaseEnded) forKey:@"_phase"];
+    [touch setValue:@(t0 + 0.09) forKey:@"_timestamp"];
+    [[UIApplication sharedApplication] sendEvent:event];   // Ended
+
+    // B2) 自研引擎常直接在 touches 方法里判定点击（不走手势），对命中链上真正
+    //     重写 touches 的 view 补发同一 touch 的完整 Began→Ended
+    UIView *tv = hit;
+    while (tv) {
+        if (tv.userInteractionEnabled && SNClassOverridesTouches(tv.class)) {
+            @try {
+                [touch setValue:@(UITouchPhaseBegan) forKey:@"_phase"];
+                [tv touchesBegan:touches withEvent:event];
+                [touch setValue:@(UITouchPhaseEnded) forKey:@"_phase"];
+                [tv touchesEnded:touches withEvent:event];
+                SNWriteLog([NSString stringWithFormat:@"通用点击·Lynx直调touches: %@",
+                            NSStringFromClass(tv.class)]);
+            } @catch (NSException *e) {}
+            break;
         }
-        // 辅助功能无响应则退回完整时序 sendEvent
-        if (act) {
-            SNWriteLog([NSString stringWithFormat:@"通用点击·Lynx辅助功能激活: %@", NSStringFromClass(hit.class)]);
-            return YES;
-        }
-        variant = 0;
+        tv = tv.superview;
     }
-    UIView *touchView = (variant == 2) ? hit : lynxRoot;
-    UITouch *began = [self snTouchAt:point inWindow:win view:touchView phase:UITouchPhaseBegan identifier:tid];
-    [began setValue:@(t0) forKey:@"_timestamp"];
-    UITouch *moved = [self snTouchAt:point inWindow:win view:touchView phase:UITouchPhaseMoved identifier:tid];
-    [moved setValue:@(t0 + 0.04) forKey:@"_timestamp"];
-    UITouch *ended = [self snTouchAt:point inWindow:win view:touchView phase:UITouchPhaseEnded identifier:tid];
-    [ended setValue:@(t0 + 0.10) forKey:@"_timestamp"];
-    NSSet *bSet = [NSSet setWithObject:began];
-    NSSet *mSet = [NSSet setWithObject:moved];
-    NSSet *eSet = [NSSet setWithObject:ended];
-    UIEvent *evB = [self snEventWithTouches:bSet inWindow:win];
-    UIEvent *evM = [self snEventWithTouches:mSet inWindow:win];
-    UIEvent *evE = [self snEventWithTouches:eSet inWindow:win];
-    if (variant == 1) {
-        @try {
-            [lynxRoot touchesBegan:bSet withEvent:evB];
-            [lynxRoot touchesMoved:mSet withEvent:evM];
-            [lynxRoot touchesEnded:eSet withEvent:evE];
-        } @catch (NSException *e) {}
-        SNWriteLog([NSString stringWithFormat:@"通用点击·Lynx直调touches: root=%@ hit=%@",
-                    NSStringFromClass(lynxRoot.class), NSStringFromClass(hit.class)]);
-    } else {
-        [[UIApplication sharedApplication] sendEvent:evB];
-        if (variant != 2) [[UIApplication sharedApplication] sendEvent:evM];
-        if (variant == 3) [[UIApplication sharedApplication] sendEvent:evM];
-        [[UIApplication sharedApplication] sendEvent:evE];
-        SNWriteLog([NSString stringWithFormat:@"通用点击·Lynx完整时序(变体%ld): root=%@ hit=%@",
-                    (long)variant, NSStringFromClass(lynxRoot.class), NSStringFromClass(hit.class)]);
-    }
+
+    SNWriteLog([NSString stringWithFormat:@"通用点击·Lynx完整触摸(单touch+_path): root=%@ hit=%@",
+                NSStringFromClass(lynxRoot.class), NSStringFromClass(hit.class)]);
     return YES;
 }
 
