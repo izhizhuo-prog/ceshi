@@ -179,6 +179,9 @@ static void SNWriteLog(NSString *line) {
 @property (nonatomic, copy)   NSString *lastOcrText;      // 诊断：最近识别文字
 @property (nonatomic, copy)   NSString *lastLoggedOcr;    // 日志去重：上次写入日志的识别文字
 @property (nonatomic, copy)   NSString *lastTapInfo;      // 诊断：最近点击详情
+@property (nonatomic, assign) NSInteger tapStrategy;      // 点击策略轮换：0=sendEvent 1=直接touches 2=Moved+sendEvent 3=手势target
+@property (nonatomic, copy)   NSString *lastTapOcrText;   // 上次点击时识别的文字（若下一轮不变=点击没生效，换策略）
+@property (nonatomic, copy)   NSString *lastAdaptiveTapTag; // 上次点击的规则 tag（同一规则连续点无效才换策略）
 @property (nonatomic, assign) NSInteger loopLeft;          // 剩余循环次数（默认 99，每轮减 1）
 @property (nonatomic, assign) double    nextCloseMin;      // 本轮实际下播总分钟（开播成功时锁定，避免随机漂移）
 @property (nonatomic, assign) double    nextReopenMin;     // 本轮实际重开等待分钟（下播完成时锁定）
@@ -952,7 +955,7 @@ static void SNWriteLog(NSString *line) {
         // 真机截图：拍摄页底部「相机 创作 直播」，顶部「添加音乐」；
         // 开播准备页顶部「渐进式直播奖励」也含「直播」二字，必须用 forbidWhen 排除，
         // 否则会把开播准备页点回拍摄页来回跳。定位用 OCR「直播」框中心/实测坐标。
-        @{ @"name": @"拍摄页点直播", @"tag": @"shoot_live", @"cooldown": @6,
+        @{ @"name": @"拍摄页点直播", @"tag": @"shoot_live", @"cooldown": @3,
            @"when": @[@"直播"],
            @"forbidWhen": @[@"渐进式直播奖励", @"开启直播", @"直播目标", @"粉丝团", @"添加标题"],
            @"liveTab": @YES,
@@ -1044,8 +1047,11 @@ static void SNWriteLog(NSString *line) {
         self.lastAdaptiveTapTime = now;
         self.ruleLastRun = [NSMutableDictionary dictionary];
         self.adaptiveFlags = [NSMutableSet set];
-        SNWriteLog([NSString stringWithFormat:@"【卡住自愈 #%ld】超过20秒无点击进展，点左上X退回(%.0f,%.0f)重走；识别:%@",
-                    (long)self.stuckRecoverCount, ep.x, ep.y, joined]);
+        self.lastTapOcrText = nil;
+        self.lastAdaptiveTapTag = nil;
+        self.tapStrategy = (self.tapStrategy + 1) % 4;   // 自愈后也换一种点击方式再试
+        SNWriteLog([NSString stringWithFormat:@"【卡住自愈 #%ld】超过20秒无点击进展，点左上X退回(%.0f,%.0f)重走，并切换点击策略→策略%ld；识别:%@",
+                    (long)self.stuckRecoverCount, ep.x, ep.y, (long)self.tapStrategy, joined]);
         [self refreshPanelInfo];
         return;
     }
@@ -1100,6 +1106,17 @@ static void SNWriteLog(NSString *line) {
         }
         if (!hit) continue;   // 本规则动作未命中，尝试下一条规则
 
+        // 点击策略轮换：同一条规则、点了之后屏幕文字完全没变 = 上次点击没生效
+        // （典型：TikTok 底部「直播」标签不吃 sendEvent 合成触摸）。自动换下一种点击方式。
+        if (self.lastTapOcrText && [joined isEqualToString:self.lastTapOcrText] &&
+            [self.lastAdaptiveTapTag isEqualToString:tag]) {
+            self.tapStrategy = (self.tapStrategy + 1) % 4;
+            SNWriteLog([NSString stringWithFormat:@"上次「%@」点击未改变页面，自动切换点击策略→策略%ld",
+                        r[@"name"], (long)self.tapStrategy]);
+        }
+        self.lastTapOcrText = joined;
+        self.lastAdaptiveTapTag = tag;
+
         [self tapAtPoint:p];
         [self markTap];
         self.lastAdaptiveTapTime = now;   // 有真实点击，重置看门狗计时
@@ -1129,6 +1146,9 @@ static void SNWriteLog(NSString *line) {
     self.lastRuleTag = @"等待识别页面";
     self.stepEnterTime = [NSDate date];
     self.lastAdaptiveTapTime = [NSDate date];   // 看门狗从此刻起算
+    self.lastTapOcrText = nil;
+    self.lastAdaptiveTapTag = nil;
+    self.tapStrategy = 0;
     SNWriteLog(@"一键开播：启动自适应开播（按屏幕文字自动加产品并开播）");
 }
 
@@ -1932,20 +1952,55 @@ static void SNWriteLog(NSString *line) {
 
 #pragma mark - 进程内点击
 
+// 构造合成 UITouch：补全 _touchIdentifier 等私有字段，尽量贴近系统真实触摸，
+// 否则 TikTok 底部「直播」这类靠手势识别器的自定义 view 会不认合成触摸。
+- (UITouch *)snTouchAt:(CGPoint)point
+              inWindow:(UIWindow *)win
+                  view:(UIView *)hit
+                 phase:(UITouchPhase)phase
+            identifier:(NSInteger)tid {
+    UITouch *touch = [[UITouch alloc] init];
+    NSDictionary *kv = @{
+        @"_window": win,
+        @"_view": hit,
+        @"_locationInWindow": [NSValue valueWithCGPoint:point],
+        @"_previousLocationInWindow": [NSValue valueWithCGPoint:point],
+        @"_phase": @(phase),
+        @"_tapCount": @(1),
+        @"_touchIdentifier": @(tid),
+        @"_timestamp": @(NSProcessInfo.processInfo.systemUptime),
+    };
+    for (NSString *k in kv) {
+        @try { [touch setValue:kv[k] forKey:k]; } @catch (NSException *e) {}
+    }
+    return touch;
+}
+
+- (UIEvent *)snEventWithTouches:(NSSet *)touches inWindow:(UIWindow *)win {
+    UIEvent *event = [[UIEvent alloc] init];
+    @try {
+        [event setValue:touches forKey:@"_allTouches"];
+        [event setValue:@(UIEventTypeTouches) forKey:@"_type"];
+        [event setValue:win forKey:@"_window"];
+    } @catch (NSException *e) {}
+    return event;
+}
+
 - (void)tapAtPoint:(CGPoint)point {
     UIWindow *win = [self baseWindow];   // 明确排除悬浮窗口，避免误点到浮层
     if (!win) return;
     UIView *hit = [win hitTest:point withEvent:nil];
     CGSize ws = win.bounds.size;
-    self.lastTapInfo = [NSString stringWithFormat:@"(%.2f,%.2f)→%@",
+    NSInteger strat = self.tapStrategy % 4;
+    self.lastTapInfo = [NSString stringWithFormat:@"(%.2f,%.2f)→%@ 策略%ld",
         ws.width > 0 ? point.x / ws.width : 0, ws.height > 0 ? point.y / ws.height : 0,
-        hit ? NSStringFromClass(hit.class) : @"空"];
+        hit ? NSStringFromClass(hit.class) : @"空", (long)strat];
     if (!hit) {
         SNWriteLog(@"点击位置没有可响应视图");
         return;
     }
 
-    // 1) 标准 UIControl：直接发 TouchUpInside
+    // 0) 标准 UIControl：直接发 TouchUpInside（最可靠，不受策略影响）
     UIView *v = hit;
     while (v) {
         if ([v isKindOfClass:[UIControl class]]) {
@@ -1957,53 +2012,102 @@ static void SNWriteLog(NSString *line) {
         v = v.superview;
     }
 
-    // 2) 自定义 view（如 TikTok 弹窗按钮，靠手势识别器）：
-    //    直接调 touchesBegan/Ended 不会触发 UIGestureRecognizer，
-    //    必须经 UIApplication sendEvent: 走系统完整分发，才能触发手势识别。
+    NSInteger tid = (NSInteger)(arc4random_uniform(100000) + 1);
     @try {
-        UITouch *touch = [[UITouch alloc] init];
-        [touch setValue:win forKey:@"_window"];
-        [touch setValue:hit forKey:@"_view"];
-        [touch setValue:[NSValue valueWithCGPoint:point] forKey:@"_locationInWindow"];
-        [touch setValue:[NSValue valueWithCGPoint:point] forKey:@"_previousLocationInWindow"];
-        [touch setValue:@(UITouchPhaseBegan) forKey:@"_phase"];
-        [touch setValue:@(1) forKey:@"_tapCount"];
-        [touch setValue:[NSDate date] forKey:@"_timestamp"];
-        NSSet *touches = [NSSet setWithObject:touch];
-        UIEvent *event = [[UIEvent alloc] init];
-        [event setValue:touches forKey:@"_allTouches"];
-        [event setValue:@(UIEventTypeTouches) forKey:@"_type"];
-        [event setValue:win forKey:@"_window"];
-        [[UIApplication sharedApplication] sendEvent:event];   // Began：交给系统分发并挂上手势识别器
-        [touch setValue:@(UITouchPhaseEnded) forKey:@"_phase"];
-        [touch setValue:[NSDate date] forKey:@"_timestamp"];
-        [[UIApplication sharedApplication] sendEvent:event];   // Ended：触发 tap 手势识别
-        SNWriteLog([NSString stringWithFormat:@"sendEvent 点击(含手势): %@", NSStringFromClass(hit.class)]);
-        return;
-    } @catch (NSException *ex) {
-        SNWriteLog([NSString stringWithFormat:@"sendEvent 失败: %@", ex.reason]);
-    }
+        // 策略 0 / 2：经 UIApplication sendEvent: 走系统完整分发，触发手势识别器
+        //   strat 2 多插一个 Moved 阶段 + 稍长按压，兼容需要先 Began→Moved→Ended 的自定义 tab
+        if (strat == 0 || strat == 2) {
+            UITouch *touch = [self snTouchAt:point inWindow:win view:hit
+                                       phase:UITouchPhaseBegan identifier:tid];
+            UIEvent *event = [self snEventWithTouches:[NSSet setWithObject:touch] inWindow:win];
+            [[UIApplication sharedApplication] sendEvent:event];
+            if (strat == 2) {
+                UITouch *moved = [self snTouchAt:point inWindow:win view:hit
+                                           phase:UITouchPhaseMoved identifier:tid];
+                UIEvent *evM = [self snEventWithTouches:[NSSet setWithObject:moved] inWindow:win];
+                [[UIApplication sharedApplication] sendEvent:evM];
+            }
+            [touch setValue:@(UITouchPhaseEnded) forKey:@"_phase"];
+            [touch setValue:@(NSProcessInfo.processInfo.systemUptime) forKey:@"_timestamp"];
+            [[UIApplication sharedApplication] sendEvent:event];
+            SNWriteLog([NSString stringWithFormat:@"sendEvent 点击(策略%ld,含手势): %@",
+                        (long)strat, NSStringFromClass(hit.class)]);
+            return;
+        }
 
-    // 3) 兜底：直接 touchesBegan/Ended
-    @try {
-        UITouch *touch = [[UITouch alloc] init];
-        [touch setValue:win forKey:@"_window"];
-        [touch setValue:hit forKey:@"_view"];
-        [touch setValue:[NSValue valueWithCGPoint:point] forKey:@"_locationInWindow"];
-        [touch setValue:[NSValue valueWithCGPoint:point] forKey:@"_previousLocationInWindow"];
-        [touch setValue:@(UITouchPhaseBegan) forKey:@"_phase"];
-        [touch setValue:@(1) forKey:@"_tapCount"];
-        [touch setValue:[NSDate date] forKey:@"_timestamp"];
-        NSSet *touches = [NSSet setWithObject:touch];
-        UIEvent *event = [[UIEvent alloc] init];
-        [event setValue:touches forKey:@"_allTouches"];
-        [event setValue:@(UIEventTypeTouches) forKey:@"_type"];
-        [hit touchesBegan:touches withEvent:event];
-        [touch setValue:@(UITouchPhaseEnded) forKey:@"_phase"];
-        [hit touchesEnded:touches withEvent:event];
-        SNWriteLog([NSString stringWithFormat:@"合成触摸兜底点击: %@", NSStringFromClass(hit.class)]);
+        // 策略 1：直接把 touchesBegan/Ended 发到 hit 及其父链上真正实现 touches 方法的 view
+        //   （TikTok 底部「直播」这类自定义 view 常直接重写 touches，不吃 sendEvent 的手势路径）
+        if (strat == 1) {
+            UITouch *touch = [self snTouchAt:point inWindow:win view:hit
+                                       phase:UITouchPhaseBegan identifier:tid];
+            NSSet *touches = [NSSet setWithObject:touch];
+            UIEvent *event = [self snEventWithTouches:touches inWindow:win];
+            UIView *target = hit;
+            while (target) {
+                if (target.userInteractionEnabled &&
+                    [target respondsToSelector:@selector(touchesBegan:withEvent:)]) {
+                    [target touchesBegan:touches withEvent:event];
+                    [touch setValue:@(UITouchPhaseEnded) forKey:@"_phase"];
+                    [target touchesEnded:touches withEvent:event];
+                    SNWriteLog([NSString stringWithFormat:@"直接touches点击(策略1): %@",
+                                NSStringFromClass(target.class)]);
+                    return;
+                }
+                target = target.superview;
+            }
+        }
+
+        // 策略 3：直接触发 hit 及父链上 UITapGestureRecognizer 的 target/action（绕过手势状态机）
+        if (strat == 3) {
+            UIView *target = hit;
+            while (target) {
+                BOOL fired = NO;
+                for (UIGestureRecognizer *g in target.gestureRecognizers) {
+                    if (![g isKindOfClass:[UITapGestureRecognizer class]] || !g.enabled) continue;
+                    NSArray *ts = nil;
+                    @try { ts = [g valueForKey:@"_targets"]; } @catch (NSException *e) {}
+                    for (id tObj in ts) {
+                        id tg = nil; NSString *act = nil;
+                        @try {
+                            tg = [tObj valueForKey:@"_target"];
+                            act = [tObj valueForKey:@"_action"];
+                        } @catch (NSException *e) {}
+                        if (!tg || !act) continue;
+                        SEL sel = NSSelectorFromString(act);
+                        if (![tg respondsToSelector:sel]) continue;
+                        NSMethodSignature *sig = [tg methodSignatureForSelector:sel];
+                        if (!sig) continue;
+                        NSInvocation *inv = [NSInvocation invocationWithMethodSignature:sig];
+                        [inv setTarget:tg];
+                        [inv setSelector:sel];
+                        if (sig.numberOfArguments >= 3) {
+                            id arg = g;
+                            [inv setArgument:&arg atIndex:2];
+                        }
+                        [inv invoke];
+                        fired = YES;
+                    }
+                }
+                if (fired) {
+                    SNWriteLog([NSString stringWithFormat:@"手势target点击(策略3): %@",
+                                NSStringFromClass(target.class)]);
+                    return;
+                }
+                target = target.superview;
+            }
+            // 没找到手势 target，退回 sendEvent
+            UITouch *touch = [self snTouchAt:point inWindow:win view:hit
+                                       phase:UITouchPhaseBegan identifier:tid];
+            UIEvent *event = [self snEventWithTouches:[NSSet setWithObject:touch] inWindow:win];
+            [[UIApplication sharedApplication] sendEvent:event];
+            [touch setValue:@(UITouchPhaseEnded) forKey:@"_phase"];
+            [[UIApplication sharedApplication] sendEvent:event];
+            SNWriteLog([NSString stringWithFormat:@"手势target未找到，退回sendEvent(策略3): %@",
+                        NSStringFromClass(hit.class)]);
+            return;
+        }
     } @catch (NSException *ex) {
-        SNWriteLog([NSString stringWithFormat:@"合成触摸失败: %@", ex.reason]);
+        SNWriteLog([NSString stringWithFormat:@"点击策略%ld失败: %@", (long)strat, ex.reason]);
     }
 }
 @end
