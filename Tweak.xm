@@ -1578,7 +1578,7 @@ static void SNWriteLog(NSString *line) {
             if ([r[@"flagSet"] isEqualToString:@"didAddGoods"]) {
                 self.didAddGoods = YES;
                 self.goodsAdded = YES;
-                SNWriteLog(@"【阶段推进】执行「%@」→ 商品已加好，本轮锁定不再重复添加商品", r[@"name"]);
+                SNWriteLog([NSString stringWithFormat:@"【阶段推进】执行「%@」→ 商品已加好，本轮锁定不再重复添加商品", r[@"name"]]);
             }
         }
         if (r[@"flagClear"]) [self.adaptiveFlags removeObject:r[@"flagClear"]];
