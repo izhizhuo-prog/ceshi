@@ -271,6 +271,7 @@ static void SNWriteLog(NSString *line) {
 - (void)dumpViewsNearPoint:(CGPoint)point inWindow:(UIWindow *)win;
 - (BOOL)snFireBottomLiveGestureInWindow:(UIWindow *)win;
 - (BOOL)snTapCollectionCellAtPoint:(CGPoint)point inWindow:(UIWindow *)win hit:(UIView *)hit;
+- (BOOL)snTapLynxAtPoint:(CGPoint)point inWindow:(UIWindow *)win hit:(UIView *)hit;
 @end
 
 @implementation SNAutomationEngine
@@ -1302,7 +1303,8 @@ static void SNWriteLog(NSString *line) {
         //     排除开播准备页特征词，绝不能把刚进来的开播准备页 X 掉退回主页
         @{ @"name": @"兜底关X或返回", @"tag": @"fallback_close", @"cooldown": @8,
            @"when": @[],
-           @"forbidWhen": @[@"翻转", @"美颜", @"特效", @"添加标题", @"直播目标", @"开启直播", @"LIVE Manager"],
+           @"forbidWhen": @[@"翻转", @"美颜", @"特效", @"添加标题", @"直播目标", @"开启直播", @"LIVE Manager",
+                            @"选择直播商品", @"一口价", @"渐进式直播奖励", @"直播商品组合", @"全部添加"],
            @"closeSymbol": @YES },
     ];
 }
@@ -2466,6 +2468,76 @@ static void SNWriteLog(NSString *line) {
     return NO;
 }
 
+// 字节 Lynx 动态化页面（LynxTextView / UILynxView 等，常见于 TikTok Shop 商品选择页）：
+// 不走 UIControl、不挂手势 target、也不是 UICollectionView，触摸由最外层 UILynxView
+// 重写 touchesBegan/Moved/Ended:withEvent: 接收后交给 Lynx 引擎自行 hit-test。
+// 合成触摸要点通它：_view 要指向最外层 UILynxView（Lynx 用它做坐标映射）、
+// phase 时序要完整、_timestamp 要递增。四种变体随 self.tapStrategy 自动轮换，
+// 一次不成自动换下一种，真正「会尝试」。
+- (BOOL)snTapLynxAtPoint:(CGPoint)point
+                inWindow:(UIWindow *)win
+                    hit:(UIView *)hit {
+    if (!hit) return NO;
+    UIView *v = hit;
+    UIView *lynxRoot = nil;
+    while (v) {
+        if ([NSStringFromClass(v.class) containsString:@"Lynx"]) lynxRoot = v; // 取最外层
+        v = v.superview;
+    }
+    if (!lynxRoot) return NO;
+    NSInteger tid = (NSInteger)(arc4random_uniform(100000) + 1);
+    double t0 = NSProcessInfo.processInfo.systemUptime;
+    // 变体4：iOS 辅助功能激活（Lynx/Flutter/RN 自研引擎通常实现 accessibilityActivate）
+    NSInteger variant = self.tapStrategy % 5;
+    if (variant == 4) {
+        BOOL act = NO;
+        UIView *a = hit;
+        while (a && a != lynxRoot.superview) {
+            if ([a respondsToSelector:@selector(accessibilityActivate)] && a.isAccessibilityElement) {
+                @try { act = [a accessibilityActivate]; } @catch (NSException *e) {}
+                if (act) break;
+            }
+            a = a.superview;
+        }
+        // 辅助功能无响应则退回完整时序 sendEvent
+        if (act) {
+            SNWriteLog([NSString stringWithFormat:@"通用点击·Lynx辅助功能激活: %@", NSStringFromClass(hit.class)]);
+            return YES;
+        }
+        variant = 0;
+    }
+    UIView *touchView = (variant == 2) ? hit : lynxRoot;
+    UITouch *began = [self snTouchAt:point inWindow:win view:touchView phase:UITouchPhaseBegan identifier:tid];
+    [began setValue:@(t0) forKey:@"_timestamp"];
+    UITouch *moved = [self snTouchAt:point inWindow:win view:touchView phase:UITouchPhaseMoved identifier:tid];
+    [moved setValue:@(t0 + 0.04) forKey:@"_timestamp"];
+    UITouch *ended = [self snTouchAt:point inWindow:win view:touchView phase:UITouchPhaseEnded identifier:tid];
+    [ended setValue:@(t0 + 0.10) forKey:@"_timestamp"];
+    NSSet *bSet = [NSSet setWithObject:began];
+    NSSet *mSet = [NSSet setWithObject:moved];
+    NSSet *eSet = [NSSet setWithObject:ended];
+    UIEvent *evB = [self snEventWithTouches:bSet inWindow:win];
+    UIEvent *evM = [self snEventWithTouches:mSet inWindow:win];
+    UIEvent *evE = [self snEventWithTouches:eSet inWindow:win];
+    if (variant == 1) {
+        @try {
+            [lynxRoot touchesBegan:bSet withEvent:evB];
+            [lynxRoot touchesMoved:mSet withEvent:evM];
+            [lynxRoot touchesEnded:eSet withEvent:evE];
+        } @catch (NSException *e) {}
+        SNWriteLog([NSString stringWithFormat:@"通用点击·Lynx直调touches: root=%@ hit=%@",
+                    NSStringFromClass(lynxRoot.class), NSStringFromClass(hit.class)]);
+    } else {
+        [[UIApplication sharedApplication] sendEvent:evB];
+        if (variant != 2) [[UIApplication sharedApplication] sendEvent:evM];
+        if (variant == 3) [[UIApplication sharedApplication] sendEvent:evM];
+        [[UIApplication sharedApplication] sendEvent:evE];
+        SNWriteLog([NSString stringWithFormat:@"通用点击·Lynx完整时序(变体%ld): root=%@ hit=%@",
+                    (long)variant, NSStringFromClass(lynxRoot.class), NSStringFromClass(hit.class)]);
+    }
+    return YES;
+}
+
 // 通用点击引擎：TikTok 开播链路里的自定义按钮（拍摄页「直播」、开播准备页「企业」、
 // 后续的 TikTok Shop / 直播商品集 / 全部添加 / 完成 / 开启直播 等）几乎都不是标准 UIButton，
 // 而是各种自定义 UICollectionViewCell / UIView + 长按手势，且每个页面类名都不一样。
@@ -2650,8 +2722,11 @@ static void SNWriteLog(NSString *line) {
         v = v.superview;
     }
 
-    // 0.5) 拍摄页底部「直播」tab（AWESwitchRecordModeCollectionView 的 cell）：
-    //      标准 UICollectionView 选中 + delegate 点击 + 长按手势直调，优先于合成触摸策略
+    // 0.4) 字节 Lynx 动态化页面（LynxTextView / UILynxView）：
+    //      完整 Began→Moved→Ended 时序 + 最外层 UILynxView 映射，随策略轮换 4 种变体
+    if ([self snTapLynxAtPoint:point inWindow:win hit:hit]) return;
+
+    // 0.5) 通用列表/手势/自定义 touches 点击引擎（cell 选中 + delegate + 手势直调 + 直接touches）
     if ([self snTapCollectionCellAtPoint:point inWindow:win hit:hit]) return;
 
     NSInteger tid = (NSInteger)(arc4random_uniform(100000) + 1);
