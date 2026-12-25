@@ -2,6 +2,9 @@
 #import <Vision/Vision.h>
 #import <objc/runtime.h>
 
+// 标记程序自己合成的 UITouch（触摸透视模式下跳过，只记录用户真实手指的触摸）
+static char kSNSyntheticKey = 0;
+
 // 点击策略轮换顺序：sendEvent(0) → 手势target直调(3) → 直接touches(1) → Moved+sendEvent(2)
 // TikTok 底部「直播」这类自定义 UIView 最吃「手势target直调」，故放在第 2 顺位尽快尝试。
 static NSInteger SNNextTapStrategy(NSInteger cur) {
@@ -264,6 +267,8 @@ static void SNWriteLog(NSString *line) {
 @property (nonatomic, strong) NSMutableArray<NSDictionary *> *pageBook; // 已采集页面库（自动存 sn_pages.json）
 @property (nonatomic, copy)   NSString *lastPageInfo;       // 诊断：当前处于哪一页（页面库匹配）
 @property (nonatomic, strong) UIButton *collectBtn;         // 面板「页面采集开关」
+@property (nonatomic, assign) BOOL     touchSpyMode;        // YES=触摸透视：记录真实手指触摸的命中链/手势/状态（只记不点）
+@property (nonatomic, strong) UIButton *spyBtn;             // 面板「触摸透视开关」
 @property (nonatomic, strong) UIButton *exportBtn;          // 日志窗口「导出日志」
 + (instancetype)shared;
 - (void)scheduleScan;
@@ -274,6 +279,8 @@ static void SNWriteLog(NSString *line) {
 - (BOOL)snTapLynxAtPoint:(CGPoint)point inWindow:(UIWindow *)win hit:(UIView *)hit;
 - (BOOL)isLiveRoomScreen:(NSString *)joined;
 - (void)enterLiveSessionWithReason:(NSString *)reason;
+- (void)toggleTouchSpyMode;
+- (void)spyLogTouch:(UITouch *)t;
 @end
 
 @implementation SNAutomationEngine
@@ -567,12 +574,24 @@ static void SNWriteLog(NSString *line) {
     UIButton *collect = [UIButton buttonWithType:UIButtonTypeCustom];
     collect.backgroundColor = [UIColor colorWithRed:0.86 green:0.95 blue:0.90 alpha:1];
     collect.layer.cornerRadius = 10;
-    [collect setTitle:@"页面采集：关（打开后随便玩，自动记录每个界面）" forState:UIControlStateNormal];
+    [collect setTitle:@"页面采集：关" forState:UIControlStateNormal];
     [collect setTitleColor:[UIColor colorWithRed:0.10 green:0.48 blue:0.28 alpha:1] forState:UIControlStateNormal];
     collect.titleLabel.font = [UIFont boldSystemFontOfSize:11];
     [collect addTarget:self action:@selector(toggleCollectMode) forControlEvents:UIControlEventTouchUpInside];
     [panel addSubview:collect];
     self.collectBtn = collect;
+
+    // 「触摸透视」开关：打开后用手指点任意按钮，程序记录真实触摸命中的 view 链、
+    // 挂着的手势及状态变化（只记不点）——一次真实点击就能定位程序该用什么方式点
+    UIButton *spy = [UIButton buttonWithType:UIButtonTypeCustom];
+    spy.backgroundColor = [UIColor colorWithRed:0.86 green:0.95 blue:0.90 alpha:1];
+    spy.layer.cornerRadius = 10;
+    [spy setTitle:@"触摸透视：关" forState:UIControlStateNormal];
+    [spy setTitleColor:[UIColor colorWithRed:0.10 green:0.48 blue:0.28 alpha:1] forState:UIControlStateNormal];
+    spy.titleLabel.font = [UIFont boldSystemFontOfSize:11];
+    [spy addTarget:self action:@selector(toggleTouchSpyMode) forControlEvents:UIControlEventTouchUpInside];
+    [panel addSubview:spy];
+    self.spyBtn = spy;
 
     // 诊断信息：引擎 + 最近一次 OCR 文字 + 最近一次点击，方便真机定位
     UILabel *diag = [[UILabel alloc] init];
@@ -631,7 +650,9 @@ static void SNWriteLog(NSString *line) {
     self.reenableBtn.frame = CGRectMake(16, 340, pw - 32, 48);
     self.testBtn.frame = CGRectMake(16, 396, pw - 32, 32);
     self.logBtn.frame = CGRectMake(16, 434, pw - 32, 32);
-    self.collectBtn.frame = CGRectMake(16, 472, pw - 32, 32);
+    CGFloat halfW = (pw - 32 - 8) / 2.0;   // 采集/透视两个开关并排
+    self.collectBtn.frame = CGRectMake(16, 472, halfW, 32);
+    self.spyBtn.frame = CGRectMake(16 + halfW + 8, 472, halfW, 32);
     self.stepLabel.frame = CGRectMake(16, 510, pw - 32, 20);
     self.diagLabel.frame = CGRectMake(16, 532, pw - 32, 76);
 
@@ -855,6 +876,64 @@ static void SNWriteLog(NSString *line) {
         SNWriteLog([NSString stringWithFormat:@"【页面采集已关闭】共记录 %lu 个不同界面，已存页面图鉴",
                     (unsigned long)self.pageBook.count]);
     }
+}
+
+// 触摸透视开关：记录真实手指触摸的完整底细（命中链/手势/状态），一次点击定位点击方式
+- (void)toggleTouchSpyMode {
+    self.touchSpyMode = !self.touchSpyMode;
+    [self.spyBtn setTitle:self.touchSpyMode ? @"触摸透视：开" : @"触摸透视：关"
+                 forState:UIControlStateNormal];
+    self.spyBtn.backgroundColor = self.touchSpyMode
+        ? [UIColor colorWithRed:0.78 green:0.92 blue:0.84 alpha:1]
+        : [UIColor colorWithRed:0.86 green:0.95 blue:0.90 alpha:1];
+    SNWriteLog(self.touchSpyMode
+        ? @"【触摸透视已开启】现在用手指点一次卡住的按钮（如「添加商品」），真实触摸命中的 view、手势、状态都会写进日志，发给我即可一次定位"
+        : @"【触摸透视已关闭】");
+}
+
+// 触摸透视记录：真实触摸的命中 view、向上父链、每层挂着的手势及状态（只读不改）
+- (void)spyLogTouch:(UITouch *)t {
+    UIView *v = t.view;
+    UIWindow *win = t.window;
+    if (!v || !win) { SNWriteLog(@"触摸透视: 该触摸无 view/window，跳过"); return; }
+    NSString *ph;
+    switch (t.phase) {
+        case UITouchPhaseBegan: ph = @"按下"; break;
+        case UITouchPhaseEnded: ph = @"抬起"; break;
+        case UITouchPhaseMoved: return;              // 移动太吵不记
+        default: ph = @"其他"; break;
+    }
+    NSMutableString *s = [NSMutableString stringWithFormat:
+        @"触摸透视[%@] 坐标 %@ 命中 %@\n",
+        ph, NSStringFromCGPoint([t locationInView:win]), NSStringFromClass(v.class)];
+    UIView *c = v;
+    int depth = 0;
+    while (c && depth < 8) {
+        [s appendFormat:@"  L%d %@ frame=%@\n", depth, NSStringFromClass(c.class),
+            NSStringFromCGRect(c.frame)];
+        for (UIGestureRecognizer *g in c.gestureRecognizers) {
+            [s appendFormat:@"      ↳手势 %@ enabled=%d state=%ld\n",
+                NSStringFromClass(g.class), g.enabled ? 1 : 0, (long)g.state];
+        }
+        c = c.superview;
+        depth++;
+    }
+    // 抬起时顺带看手势最终状态：哪个识别器把这次点击接走了
+    if (t.phase == UITouchPhaseEnded) {
+        c = v; depth = 0;
+        while (c && depth < 8) {
+            for (UIGestureRecognizer *g in c.gestureRecognizers) {
+                if (g.state == UIGestureRecognizerStateEnded ||
+                    g.state == UIGestureRecognizerStateChanged) {
+                    [s appendFormat:@"  ★抬起时手势 %@ 触发成功(state=%ld)\n",
+                        NSStringFromClass(g.class), (long)g.state];
+                }
+            }
+            c = c.superview;
+            depth++;
+        }
+    }
+    SNWriteLog(s);
 }
 
 // 页面指纹匹配：用识别到的词集合与页面库求重合度，返回「页面#N 名字」；认不出则新建页面
@@ -2365,6 +2444,7 @@ static void SNWriteLog(NSString *line) {
     for (NSString *k in kv) {
         @try { [touch setValue:kv[k] forKey:k]; } @catch (NSException *e) {}
     }
+    objc_setAssociatedObject(touch, &kSNSyntheticKey, @YES, OBJC_ASSOCIATION_RETAIN);  // 标记为合成触摸
     return touch;
 }
 
@@ -3028,6 +3108,27 @@ static void SNWriteLog(NSString *line) {
     }
 }
 @end
+
+// 触摸透视：拦截真实触摸事件，记录用户手指按下/抬起时的命中链与手势状态（只记不点）
+%hook UIApplication
+- (void)sendEvent:(UIEvent *)event {
+    %orig;
+    @try {
+        SNAutomationEngine *eng = [SNAutomationEngine shared];
+        if (!eng.touchSpyMode) return;
+        NSSet *all = nil;
+        @try { all = [event valueForKey:@"_touches"]; } @catch (NSException *e) {}
+        if (!all.count) { @try { all = [event valueForKey:@"touches"]; } @catch (NSException *e) {} }
+        if (!all.count) return;
+        for (UITouch *t in all) {
+            if (objc_getAssociatedObject(t, &kSNSyntheticKey)) continue;  // 跳过程序合成的
+            if (t.phase == UITouchPhaseBegan || t.phase == UITouchPhaseEnded) {
+                [eng spyLogTouch:t];
+            }
+        }
+    } @catch (NSException *e) {}
+}
+%end
 
 %hook UIViewController
 - (void)viewDidAppear:(BOOL)animated {
