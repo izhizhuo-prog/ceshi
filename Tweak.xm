@@ -2412,7 +2412,7 @@ static void SNWriteLog(NSString *line) {
     NSMutableArray *lines = [NSMutableArray array];
     UIView *v = hit;
     int depth = 0;
-    while (v && depth < 5) {
+    while (v && depth < 8) {
         CGRect f = [v convertRect:v.bounds toView:win];
         CGFloat nx = ws.width > 0 ? f.origin.x / ws.width : 0;
         CGFloat ny = ws.height > 0 ? f.origin.y / ws.height : 0;
@@ -2436,6 +2436,25 @@ static void SNWriteLog(NSString *line) {
                 }
                 [s appendFormat:@" %@(%@%@)", NSStringFromClass(g.class),
                  g.enabled ? @"开" : @"关", actStr.length ? [NSString stringWithFormat:@":%@", actStr] : @""];
+            }
+        }
+        // 辅助功能元素：自研引擎（Lynx/RN）的可点按钮常挂在这，dump 出来才能定位辅助激活为什么不命中
+        NSArray *axEls = nil;
+        @try { axEls = v.accessibilityElements; } @catch (NSException *e) {}
+        if (axEls.count) {
+            [s appendFormat:@" 辅助元素%lu个:", (unsigned long)axEls.count];
+            NSInteger shown = 0;
+            for (id el in axEls) {
+                if (shown >= 3) { [s appendString:@" …"]; break; }
+                NSString *lbl = @"";
+                @try { lbl = [el accessibilityLabel] ?: @""; } @catch (NSException *e) {}
+                CGRect af = CGRectZero;
+                @try { af = [el accessibilityFrame]; } @catch (NSException *e) {}
+                CGPoint c = af.origin.x || af.origin.y
+                    ? [win convertPoint:af.origin fromView:nil] : CGPointZero;
+                [s appendFormat:@" %@(%.0f,%.0f)",
+                 lbl.length ? lbl : NSStringFromClass([el class]), c.x, c.y];
+                shown++;
             }
         }
         [lines addObject:s];
@@ -2604,7 +2623,10 @@ static void SNWriteLog(NSString *line) {
 
     SNWriteLog([NSString stringWithFormat:@"通用点击·Lynx完整触摸(单touch+_path): root=%@ hit=%@",
                 NSStringFromClass(lynxRoot.class), NSStringFromClass(hit.class)]);
-    return YES;
+    // 关键：只有「辅助功能激活」真正触发才算点通；合成触摸/直调 touches 发完不短路，
+    // 返回 NO 让后续通用引擎（列表 cell 选中 / 手势 target 直调）和点击策略继续尝试。
+    // 此前这里无条件 return YES，把手势直调整条通路挡死，导致 Lynx 页永远点不通。
+    return NO;
 }
 
 // 通用点击引擎：TikTok 开播链路里的自定义按钮（拍摄页「直播」、开播准备页「企业」、
@@ -2685,7 +2707,7 @@ static void SNWriteLog(NSString *line) {
     //    长按类手势会检查 state，先短暂改成 Ended 再调，调完还原。
     UIView *gView = hit;
     int gDepth = 0;
-    while (gView && gDepth < 6) {
+    while (gView && gDepth < 8) {
         for (UIGestureRecognizer *g in gView.gestureRecognizers) {
             if (!g.enabled) continue;
             NSMutableArray *acts = [NSMutableArray array];
@@ -2792,7 +2814,8 @@ static void SNWriteLog(NSString *line) {
     }
 
     // 0.4) 字节 Lynx 动态化页面（LynxTextView / UILynxView）：
-    //      完整 Began→Moved→Ended 时序 + 最外层 UILynxView 映射，随策略轮换 4 种变体
+    //      先试辅助功能激活（VoiceOver 等价触发）；激活不成功则发一遍合成触摸后放行，
+    //      让下面的通用引擎（cell 选中 / 手势 target 直调）继续尝试，绝不能短路
     if ([self snTapLynxAtPoint:point inWindow:win hit:hit]) return;
 
     // 0.5) 通用列表/手势/自定义 touches 点击引擎（cell 选中 + delegate + 手势直调 + 直接touches）
