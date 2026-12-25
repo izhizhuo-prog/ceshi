@@ -1,6 +1,18 @@
 #import <UIKit/UIKit.h>
 #import <Vision/Vision.h>
 #import <objc/runtime.h>
+#import <mach-o/dyld.h>
+
+// 统计进程内加载了几份 simnote dylib（重复注入会导致多个旧版引擎同时抢着点，改新版不生效）
+static NSInteger SNSimnoteDylibCount(void) {
+    NSInteger cnt = 0;
+    uint32_t n = _dyld_image_count();
+    for (uint32_t i = 0; i < n; i++) {
+        const char *nm = _dyld_get_image_name(i);
+        if (nm && strstr(nm, "simnote")) cnt++;
+    }
+    return cnt;
+}
 
 // 标记程序自己合成的 UITouch（触摸透视模式下跳过，只记录用户真实手指的触摸）
 static char kSNSyntheticKey = 0;
@@ -327,8 +339,15 @@ static void SNWriteLog(NSString *line) {
     self.timer = [NSTimer scheduledTimerWithTimeInterval:kSNHeartbeat
                                                  target:self selector:@selector(scanOnce)
                                                userInfo:nil repeats:YES];
-    SNWriteLog([NSString stringWithFormat:@"【v1219 新版·圆圈坐标对准+真手指式触摸+返回两次】启动：默认 %.0f 分钟后下播、下播后 1~5 分随机循环开播、共 %ld 次，点「一键开播」开始%@",
+    NSInteger dylibCnt = SNSimnoteDylibCount();
+    SNWriteLog([NSString stringWithFormat:@"【v1220 新版·圆圈坐标再校准+辅助激活+重复注入自检】启动：默认 %.0f 分钟后下播、下播后 1~5 分随机循环开播、共 %ld 次，点「一键开播」开始%@",
                 [self defaultCloseTotalMin], (long)self.loopLeft, self.fused ? @"（当前已熔断）" : @""]);
+    if (dylibCnt > 1) {
+        SNWriteLog([NSString stringWithFormat:@"⚠️【重复注入警告】检测到进程内加载了 %ld 份 simnote dylib！旧版会抢着点击导致新版改动全部无效，请到 TrollFools 把 TikTok 里所有 simnote 注入全部移除，只重新注入这 1 份最新版，再彻底杀掉 TikTok 后台重开",
+                    (long)dylibCnt]);
+    } else {
+        SNWriteLog([NSString stringWithFormat:@"注入自检正常：进程内仅 %ld 份 simnote dylib", (long)dylibCnt]);
+    }
 }
 
 #pragma mark - 浮条 UI
@@ -380,7 +399,7 @@ static void SNWriteLog(NSString *line) {
     // 左上角标题（带版本号水印，方便肉眼确认装的是不是最新版）
     UILabel *title = [[UILabel alloc] init];
     title.tag = 100;
-    title.text = @"一键开播 · 定时下播  v1219";
+    title.text = @"一键开播 · 定时下播  v1220";
     title.font = [UIFont boldSystemFontOfSize:14];
     title.textColor = [UIColor colorWithRed:0.35 green:0.38 blue:0.44 alpha:1];
     [panel addSubview:title];
@@ -1173,21 +1192,27 @@ static void SNWriteLog(NSString *line) {
 // 每秒刷新胶囊浮条文字与自适应宽度（心跳里调用，纯 UI，不抓屏不 OCR）
 - (void)refreshMiniBar {
     if (!self.iconBtn || self.iconBtn.hidden) return;
-    NSString *txt = [self miniStatusText];
+    // 常驻显示版本 + 注入份数：重复注入多个 dylib 时直接打「⚠N份」并标红，
+    // 用户不用发日志、看一眼右上角就能确认是否只剩 1 份新版在运行。
+    NSInteger dc = SNSimnoteDylibCount();
+    NSString *prefix = dc > 1
+        ? [NSString stringWithFormat:@"⚠%ld份 v1220 ", (long)dc]
+        : @"v1220 ";
+    NSString *txt = [prefix stringByAppendingString:[self miniStatusText]];
     if (![txt isEqualToString:[self.iconBtn titleForState:UIControlStateNormal]]) {
         [self.iconBtn setTitle:txt forState:UIControlStateNormal];
     }
     CGFloat bw = [txt sizeWithAttributes:@{NSFontAttributeName: self.iconBtn.titleLabel.font}].width + 24;
     if (bw < 90) bw = 90;
-    if (bw > 210) bw = 210;
+    if (bw > 240) bw = 240;
     UIView *sup = self.iconBtn.superview;
     CGFloat w = sup ? sup.bounds.size.width : [UIScreen mainScreen].bounds.size.width;
     CGRect f = self.iconBtn.frame;
     f.size = CGSizeMake(bw, 28);
     f.origin.x = w - bw - 12;
     self.iconBtn.frame = f;
-    // 运行中绿色描边、熔断红色，进一步一眼分辨程序是否活着
-    if (self.fused) {
+    // 重复注入 / 熔断 红色，运行中绿色，其余黑色，一眼分辨程序死活与是否装对
+    if (dc > 1 || self.fused) {
         self.iconBtn.backgroundColor = [[UIColor colorWithRed:0.85 green:0.20 blue:0.20 alpha:1] colorWithAlphaComponent:0.82];
     } else if (self.pendingOpenDate || self.adaptiveMode || self.explainPhase > 0 ||
                self.chain.count > 0 || self.nextFireDate) {
@@ -2213,17 +2238,18 @@ static void SNWriteLog(NSString *line) {
         CGFloat cy = 1.0f - norm.origin.y - norm.size.height * 0.5;
         if (cy < bestGoodsCy) bestGoodsCy = cy;
     }
-    // 1324 触摸透视铁证：用户手动点中圆圈的真实坐标是 (34.67, 142.67)，
-    // 对应归一化 (0.089, 0.169)，命中 18.67×18.67 的 UILynxView 圆圈。
-    // 旧版点 (0.12, 0.155)=(47,131) 距圆心 17px，完全在圆圈外，故圆圈从未选中！
-    // 实测关系：名称行「⑦ 2033>」cy=0.1549、描述行「21件商品」cy=0.1751，
-    // 圆圈中心 cy=0.169 = 描述行cy - 0.006 = 名称行cy + 0.014。
-    CGFloat dotCy = 0.169;
-    if (bestGoodsCy < 1.5)      dotCy = bestGoodsCy - 0.006;   // 最准：描述行上方一点
-    else if (bestTitleCy < 1.5) dotCy = bestTitleCy + 0.014;   // 兜底：名称行下方一点
+    // 1324 + 1403 两次触摸透视实证（用户手动点中圆圈并让 OCR 从「⑦/2033>」变「◎2033>」）：
+    //   1324 手动点中 (34.67,142.67)、1403 手动点中 (47,136.67)，均命中 18.67×18.67 的 UILynxView 圆圈。
+    //   两次中点 ≈ (41,140) → 归一化 (0.105,0.166)；取 (0.110,0.162)=(43,137) 稳妥落在圆圈内。
+    //   旧版 (0.12,0.155)=(47,131) 偏高、v1219 (0.089,0.169)=(35,143) 偏左下，均略偏。
+    // 描述行「21件商品」cy=0.1751、名称行 cy=0.155；
+    // 圆圈中心 cy=0.162 = 描述行cy - 0.013 = 名称行cy + 0.007。
+    CGFloat dotCy = 0.162;
+    if (bestGoodsCy < 1.5)      dotCy = bestGoodsCy - 0.013;   // 最准：描述行上方一点
+    else if (bestTitleCy < 1.5) dotCy = bestTitleCy + 0.007;   // 兜底：名称行下方一点
     if (dotCy < 0.14) dotCy = 0.14;
     if (dotCy > 0.20) dotCy = 0.20;
-    CGFloat dotX = 0.089 * size.width;
+    CGFloat dotX = 0.110 * size.width;
     *outPoint = CGPointMake(dotX, dotCy * size.height);
     SNWriteLog([NSString stringWithFormat:@"选圆圈定位: 商品集行cy=%.3f 件商品行cy=%.3f → 圆圈(%.0f,%.0f)",
                 bestTitleCy, bestGoodsCy, dotX, dotCy * size.height]);
@@ -2990,7 +3016,28 @@ static void SNWriteLog(NSString *line) {
             }
         }
 
-        // ② 1324 触摸透视铁证：圆圈是 18.67×18.67 的 UILynxView，命中链上没有任何
+        // ①5 优先辅助功能激活：单选圆圈若是 UIAccessibilityElement，这是最可靠的外部激活，
+        //     且不算一次触摸、不会触发「连点两次取消选中」。成功即返回，不再发合成触摸。
+        for (UIView *a in chain) {
+            NSArray *axEls = nil;
+            @try { axEls = a.accessibilityElements; } @catch (NSException *e) {}
+            for (id el in axEls) {
+                if (![el respondsToSelector:@selector(accessibilityActivate)]) continue;
+                CGRect af = CGRectZero;
+                @try { af = [el accessibilityFrame]; } @catch (NSException *e) {}
+                if (!CGRectIsEmpty(af) && CGRectContainsPoint(af, point)) {
+                    BOOL act = NO;
+                    @try { act = [el accessibilityActivate]; } @catch (NSException *e) {}
+                    if (act) {
+                        SNWriteLog([NSString stringWithFormat:@"Lynx按钮·辅助激活成功: %@ on %@ (%.0f,%.0f)",
+                                    NSStringFromClass([el class]), NSStringFromClass(a.class), point.x, point.y]);
+                        return YES;
+                    }
+                }
+            }
+        }
+
+        // ② 1324/1403 触摸透视铁证：圆圈是 18.67×18.67 的 UILynxView，命中链上没有任何
         //    UIGestureRecognizer，靠 Lynx 引擎在 touches 方法里把触摸转成点击。
         //    旧版②去驱动更上层 HybridLynxView 的 LynxTouchHandler，即便 state=3 也
         //    与圆圈无关（点根本没落在圆圈上），还 return YES 短路了真正有效的合成触摸。
