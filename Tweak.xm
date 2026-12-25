@@ -184,7 +184,8 @@ static BOOL SNClassOverridesTouches(Class cls) {
 //        下播后 30 秒循环重开；讲解间隔缩短，1 分钟内可测到「首次讲解」和
 //        「重复讲解」两种动作。测试通过后把 kSNTestMode 改回 NO 即为正式版。
 //
-//  【正式版全套功能 v1228】：①~⑥ 全部功能始终启用，与 kSNTestMode 无关；
+//  【正式版全套功能 v1229】：①~⑥ 全部功能始终启用，与 kSNTestMode 无关；
+//        ⑦ 迷路自愈：收紧「TikTok Shop/主页点+」误判，起步区打转超30秒自动强制退回主页重走。
 //        kSNTestMode 只决定用哪套时间（YES=测试版快速时间，NO=正式版时间）。
 //        ① 每轮上播 3 小时 40~49 分（锁定具体分数并显示、不写「随机」）后下播；
 //           下播后 1~3 分自动重新开始开播；循环 99 次（每次重开软件自动回到 99）；
@@ -204,6 +205,8 @@ static BOOL SNClassOverridesTouches(Class cls) {
 // ===== 时间开关：YES=测试版快速时间（10秒开播/1分下播/30秒重开/讲解20秒），NO=正式版时间（3小时40~49分下播/1~3分重开/讲解30~60分）=====
 // v1228：正式版全部功能（停止全部/低电量自动确定/点开播关面板/讲解未生效自动重试/兜底找<或X/重开软件回到99次）照常生效，
 //        仅把 kSNTestMode 设 YES 用测试版时间连测几十次；测稳定后把这一行改回 NO 即为正式版时间，其余无需改动。
+// v1230：迷路自愈加固——强制退回窗口一旦识别已回真首页即结束窗口、当场点+重走，不再空等12秒/白点左上角。
+// v1229：迷路自愈——收紧企业抽屉/主页点+误判，起步区打转超30秒强制退回主页重走（只点 X/< 一路杀回主页）。
 // v1227：点「讲解」后若 Lynx 偶发未接住（未变「取消讲解/展示中」），等 4 秒自动重试点，最多 5 次，避免干等超时放弃
 static BOOL kSNTestMode            = YES;
 static NSTimeInterval kSNOpenDelay       = 10.0;  // 测试版：点「一键开播」后延迟 10 秒进入开播
@@ -426,6 +429,9 @@ static void SNWriteLog(NSString *line) {
 @property (nonatomic, copy)   NSString *lastShownLogLine;  // 日志窗口自动刷新：上次显示的最后一行
 @property (nonatomic, strong) NSDate  *lastAdaptiveTapTime; // 自适应：上次真实点击时刻（卡住看门狗）
 @property (nonatomic, assign) NSInteger stuckRecoverCount;  // 连续卡住自动退回次数
+@property (nonatomic, strong) NSDate  *lastGoodStageTime;   // v1229：上次到达「正确流程阶段」的时刻（迷路看门狗）
+@property (nonatomic, assign) NSInteger lostRecoverCount;    // v1229：迷路强制退回主页重走次数
+@property (nonatomic, strong) NSDate  *forcedBackHomeUntil;  // v1229：强制退回主页窗口（此期间只点X/<，不点+、TikTok Shop）
 // 页面图鉴 / 采集模式 / 日志导出
 @property (nonatomic, assign) BOOL     collectMode;         // YES=边玩边采集每个页面的文字与按钮坐标（只记不点）
 @property (nonatomic, strong) NSMutableArray<NSDictionary *> *pageBook; // 已采集页面库（自动存 sn_pages.json）
@@ -493,7 +499,7 @@ static void SNWriteLog(NSString *line) {
                                                userInfo:nil repeats:YES];
     NSInteger dylibCnt = SNSimnoteDylibCount();
     BOOL hidOK = SNInitHIDSymbols();
-    SNWriteLog([NSString stringWithFormat:@"【v1228 正式版全套功能·当前用测试版时间连测】HID真实触摸+讲解未生效自动重试+停止全部+低电量弹窗自动确定 全部已启用；时间：10 秒开播 / 1 分钟下播 / 下播后 30 秒循环重开 / 讲解每 20 秒 / 每 15 分钟查违规，共 %ld 次，点「一键开播」开始(自动关面板)——测稳定后把 kSNTestMode 改回 NO 即切正式版时间%@",
+    SNWriteLog([NSString stringWithFormat:@"【v1230 正式版全套功能·当前用测试版时间连测】HID真实触摸+讲解未生效自动重试+迷路强制退回主页(回到首页即点+重走)+停止全部+低电量弹窗自动确定 全部已启用；时间：10 秒开播 / 1 分钟下播 / 下播后 30 秒循环重开 / 讲解每 20 秒 / 每 15 分钟查违规，共 %ld 次，点「一键开播」开始(自动关面板)——测稳定后把 kSNTestMode 改回 NO 即切正式版时间%@",
                 (long)self.loopLeft, self.fused ? @"（当前已熔断）" : @""]);
     SNWriteLog(hidOK
         ? @"【HID真实触摸通道就绪】点击改用系统级 IOHIDEvent，iOS 自行生成真实 UITouch，可过 Lynx 底层校验；每步点击会打「HID真实触摸已发」"
@@ -555,7 +561,7 @@ static void SNWriteLog(NSString *line) {
     // 左上角标题（带版本号水印，方便肉眼确认装的是不是最新版）
     UILabel *title = [[UILabel alloc] init];
     title.tag = 100;
-    title.text = @"一键开播 · 定时下播  v1228（正式功能·测试时间）";
+    title.text = @"一键开播 · 定时下播  v1230（正式功能·测试时间）";
     title.font = [UIFont boldSystemFontOfSize:14];
     title.textColor = [UIColor colorWithRed:0.35 green:0.38 blue:0.44 alpha:1];
     [panel addSubview:title];
@@ -1151,7 +1157,13 @@ static void SNWriteLog(NSString *line) {
     if ([self text:joined containsAny:@[@"已加入直播", @"件商品已加入", @"商品已下架"]]) return 7;
     if ([self text:joined containsAny:@[@"直播商品组合", @"全部添加", @"LIVE product set", @"Add all"]]) return 6;
     if ([self text:joined containsAny:@[@"直播商品集"]]) return 5;
-    if ([self text:joined containsAny:@[@"TikTok Shop", @"添加游戏"]]) return 3;
+    // v1229：真正的「企业抽屉」只有「添加游戏」是独占词，且必然伴随开播准备页特征
+    // （渐进式直播奖励/翻转/美颜/添加标题）。个人主页、TikTok Shop 达人中心同样含
+    // 「TikTok Shop」字样，但绝不含「添加游戏」——旧版只凭「TikTok Shop」就把它们
+    // 误判成企业抽屉，反复点进达人中心，是「迷路打转」的根源。
+    if ([self text:joined containsAny:@[@"添加游戏"]] ||
+        ([self text:joined containsAny:@[@"TikTok Shop"]] &&
+         [self text:joined containsAny:@[@"渐进式直播奖励", @"添加标题", @"直播目标", @"翻转", @"美颜"]])) return 3;
     if ([self text:joined containsAny:@[@"选择直播商品", @"一口价", @"通过一口价发品"]]) return 4;
     if ([self text:joined containsAny:@[@"开启直播", @"开始直播", @"渐进式直播奖励",
                                         @"添加标题", @"直播目标", @"LIVE Manager"]]) {
@@ -1371,8 +1383,8 @@ static void SNWriteLog(NSString *line) {
     // 用户不用发日志、看一眼右上角就能确认是否只剩 1 份新版在运行。
     NSInteger dc = SNSimnoteDylibCount();
     NSString *prefix = dc > 1
-        ? [NSString stringWithFormat:@"⚠%ld份 v1228 ", (long)dc]
-        : @"v1228 ";
+        ? [NSString stringWithFormat:@"⚠%ld份 v1230 ", (long)dc]
+        : @"v1230 ";
     NSString *txt = [prefix stringByAppendingString:[self miniStatusText]];
     if (![txt isEqualToString:[self.iconBtn titleForState:UIControlStateNormal]]) {
         [self.iconBtn setTitle:txt forState:UIControlStateNormal];
@@ -1633,8 +1645,13 @@ static void SNWriteLog(NSString *line) {
         // 3) 主页 → 点中间 +
         // 真机截图：个人主页底部「首页 商城 + 收件箱 主页」，只有「首页」没有「推荐」，
         // 之前 all=YES 要求「首页+推荐」同时出现导致永远点不了 +。改为命中「首页」即可。
+        // v1229：达人中心底部也有「首页 商品 视频 成长」、相册有「全部 视频 照片」，
+        // 若只凭「首页」就点底部 +，会在达人中心/相册里连点无效坐标打转。
+        // 主页真特征：底部「首页 商城 收件箱 主页」或「关注/粉丝/赞」个人资料区。
         @{ @"name": @"主页点+", @"tag": @"home_plus", @"cooldown": @6,
            @"when": @[@"首页", @"推荐"],
+           @"forbidWhen": @[@"达人中心", @"选品广场", @"你的商店", @"达人活动", @"管理商品",
+                            @"最近项目", @"照片", @"实况", @"成长"],
            @"tapPoint": pPlus },
 
         // 4) 拍摄页「相机 创作 直播」→ 点底部「直播」标签
@@ -1648,8 +1665,14 @@ static void SNWriteLog(NSString *line) {
            @"tapPoint": [NSValue valueWithCGPoint:CGPointMake(0.830, 0.921)] },
 
         // 5) 企业抽屉 → 点 TikTok Shop（排在「点企业」前，避免混淆）
+        // v1229：企业抽屉的独占特征是「添加游戏」，或「TikTok Shop」+ 开播准备页特征词；
+        // 个人主页/达人中心也含「TikTok Shop」但绝不是企业抽屉，必须排除，
+        // 否则点主页/达人中心里的「TikTok Shop」入口会跳进达人中心越走越偏。
         @{ @"name": @"点TikTok Shop", @"tag": @"tiktok_shop", @"cooldown": @6,
            @"when": @[@"TikTok Shop", @"添加游戏"],
+           @"requireAny": @[@"添加游戏", @"渐进式直播奖励", @"添加标题", @"直播目标", @"翻转", @"美颜"],
+           @"forbidWhen": @[@"达人中心", @"选品广场", @"你的商店", @"达人活动", @"管理商品",
+                            @"收件箱", @"最近项目", @"照片", @"实况"],
            @"tapKeyword": @[@"TikTok Shop"] },
 
         // 6) 开播准备页 → 点「企业」（图2/图4 图标区第二行最右「企业」）
@@ -1780,6 +1803,57 @@ static void SNWriteLog(NSString *line) {
         self.lastAdaptiveTapTag = nil;
     }
 
+    // v1230 迷路强制退回主页：进入「强制退回窗口」时，只点 X/< 一路杀回主页，
+    // 绝不点「+ / TikTok Shop / 直播」等，避免刚退回又被带进达人中心形成来回打转。
+    // 加固：一旦识别到已经退回真正的首页（含「首页/推荐」且不含达人中心/相册等排除词），
+    // 立即结束退回窗口、当场往下走「主页点+」重新起步，不再空等 12 秒、也不再白点无效左上角。
+    if (self.forcedBackHomeUntil && [now timeIntervalSinceDate:self.forcedBackHomeUntil] < 0) {
+        BOOL onRealHome = [self text:joined containsAny:@[@"首页", @"推荐"]] &&
+                          ![self text:joined containsAny:@[@"达人中心", @"选品广场", @"你的商店",
+                                                           @"达人活动", @"管理商品", @"最近项目",
+                                                           @"照片", @"实况", @"成长"]];
+        if (onRealHome) {
+            self.forcedBackHomeUntil = nil;
+            self.lastGoodStageTime = now;
+            SNWriteLog([NSString stringWithFormat:@"【迷路自愈·已回到主页】结束强制退回，立即重新点+开播｜识别:%@", joined]);
+            // 不 return，直接落入下方规则引擎，规则3「主页点+」当场点 + 重走流程
+        } else {
+            CGPoint bp = CGPointZero;
+            if (![self hitCloseSymbol:items size:size point:&bp]) {
+                bp = CGPointMake(kSNPointCloseX.x * size.width, kSNPointCloseX.y * size.height);
+            }
+            [self tapAtPoint:bp];
+            [self markTap];
+            self.lastAdaptiveTapTime = now;
+            SNWriteLog([NSString stringWithFormat:@"【迷路强制退回主页】点 X/< (%.0f,%.0f)｜识别:%@", bp.x, bp.y, joined]);
+            return;
+        }
+    }
+
+    // v1229 迷路看门狗：走到「正确流程阶段」(stage>=2：开播准备页/企业抽屉/商品页) 就刷新 lastGoodStageTime。
+    // 若在起步区(stage 0/1：主页/拍摄页，含误判进来的个人主页/达人中心/相册)反复打转超过 30 秒
+    // 没能推进到开播准备页，说明迷路了，强制退回主页重走，
+    // 而不必等 35 秒「完全无点击」——因为打转时每 2~3 秒就有一次点击，旧看门狗永不触发。
+    if (!self.didAddGoods) {
+        if (stage >= 2) {
+            self.lastGoodStageTime = now;
+        } else if (self.lastGoodStageTime &&
+                   [now timeIntervalSinceDate:self.lastGoodStageTime] > 30.0) {
+            self.lostRecoverCount += 1;
+            self.forcedBackHomeUntil = [now dateByAddingTimeInterval:12.0]; // 12 秒内只点 X/< 退回主页
+            self.ruleLastRun = [NSMutableDictionary dictionary];
+            self.adaptiveFlags = [NSMutableSet set];
+            self.sameRuleTapCount = 0;
+            self.lastTapOcrText = nil;
+            self.lastAdaptiveTapTag = nil;
+            self.lastGoodStageTime = now;
+            SNWriteLog([NSString stringWithFormat:@"【迷路自愈 #%ld】起步区反复打转超30秒未进商品页，进入12秒强制退回窗口，只点 X/< 杀回主页重走｜识别:%@",
+                        (long)self.lostRecoverCount, joined]);
+            [self refreshPanelInfo];
+            return;
+        }
+    }
+
     // 卡住自愈看门狗：自适应开播中若超过 35 秒没有任何真实点击进展
     // （例如卡在相机页、OCR 既认不出「直播」也认不出 X），自动点左上 X 退回、
     // 清空规则冷却与状态标记，重走流程，绝不让程序一直卡着没动作。
@@ -1813,6 +1887,8 @@ static void SNWriteLog(NSString *line) {
         }
         // forbidWhen：命中任一排除词则跳过本规则（用于区分长相相似的两个页面）
         if (r[@"forbidWhen"] && [self text:joined containsAny:r[@"forbidWhen"]]) continue;
+        // requireAny（v1229）：命中 when 后还必须命中其中任一佐证词，防止共用词误判（如主页/达人中心的「TikTok Shop」）
+        if (r[@"requireAny"] && ![self text:joined containsAny:r[@"requireAny"]]) continue;
         if (r[@"requireFlag"] && ![self.adaptiveFlags containsObject:r[@"requireFlag"]]) continue;
         if (r[@"forbidFlag"]  && [self.adaptiveFlags containsObject:r[@"forbidFlag"]])  continue;
         if ([r[@"requireSerial"] boolValue] && !hasSerial && !self.didAddGoods) continue; // 必须有商品序号或已确认加好才点
@@ -1939,9 +2015,11 @@ static void SNWriteLog(NSString *line) {
         // 商品加好后绝不能再触发「全部添加/添加商品/直播商品集」（会掉回死循环），
         // 此时只智能找「完成」收敛到开播。
         // v1225：商品没加好时绝不在智能寻点里点「完成」，否则会把「直播商品集(0/150)」页打退回上一页
+        // v1229：去掉「TikTok Shop」——主页/达人中心也含此词，智能寻点会绕过收紧后的规则5
+        // 误点达人中心入口造成迷路；正常的进 TikTok Shop 由规则5(带佐证词)负责。
         NSArray *smartWords = self.didAddGoods
             ? @[@"完成"]
-            : @[@"全部添加", @"添加商品", @"直播商品集", @"TikTok Shop"];
+            : @[@"全部添加", @"添加商品", @"直播商品集"];
         for (NSString *kw in smartWords) {
             CGPoint sp;
             if ([self items:items hitKeyword:@[kw] size:size tapX:0.5 minY:0.10 maxY:0.98 point:&sp]) {
@@ -1968,6 +2046,8 @@ static void SNWriteLog(NSString *line) {
     self.lastRuleTag = @"等待识别页面";
     self.stepEnterTime = [NSDate date];
     self.lastAdaptiveTapTime = [NSDate date];   // 看门狗从此刻起算
+    self.lastGoodStageTime = [NSDate date];     // v1229 迷路看门狗起点
+    self.forcedBackHomeUntil = nil;
     self.lastTapOcrText = nil;
     self.lastAdaptiveTapTag = nil;
     self.tapStrategy = 0;
@@ -2710,6 +2790,8 @@ static void SNWriteLog(NSString *line) {
     self.ruleLastRun = [NSMutableDictionary dictionary];
     self.stuckRecoverCount = 0;
     self.lastAdaptiveTapTime = nil;
+    self.lastGoodStageTime = nil;
+    self.forcedBackHomeUntil = nil;
     self.lastAdaptiveTapTag = nil;
     self.lastTapOcrText = nil;
     self.nextCloseMin = kSNTestMode ? kSNTestCloseMin : [self defaultCloseTotalMin];
