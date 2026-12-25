@@ -279,6 +279,7 @@ static void SNWriteLog(NSString *line) {
 - (BOOL)snFireBottomLiveGestureInWindow:(UIWindow *)win;
 - (BOOL)snTapCollectionCellAtPoint:(CGPoint)point inWindow:(UIWindow *)win hit:(UIView *)hit;
 - (BOOL)snTapLynxAtPoint:(CGPoint)point inWindow:(UIWindow *)win hit:(UIView *)hit;
+- (BOOL)snTapSetDotAtPoint:(CGPoint)point inWindow:(UIWindow *)win;
 - (BOOL)isLiveRoomScreen:(NSString *)joined;
 - (void)enterLiveSessionWithReason:(NSString *)reason;
 - (void)toggleTouchSpyMode;
@@ -325,7 +326,7 @@ static void SNWriteLog(NSString *line) {
     self.timer = [NSTimer scheduledTimerWithTimeInterval:kSNHeartbeat
                                                  target:self selector:@selector(scanOnce)
                                                userInfo:nil repeats:YES];
-    SNWriteLog([NSString stringWithFormat:@"【v1214 新版·商品集圆圈坐标修复】启动：默认 %.0f 分钟后下播、下播后 1~5 分随机循环开播、共 %ld 次，点「一键开播」开始%@",
+    SNWriteLog([NSString stringWithFormat:@"【v1216 新版·复位手势+驱动LynxTouchHandler选中圆圈】启动：默认 %.0f 分钟后下播、下播后 1~5 分随机循环开播、共 %ld 次，点「一键开播」开始%@",
                 [self defaultCloseTotalMin], (long)self.loopLeft, self.fused ? @"（当前已熔断）" : @""]);
 }
 
@@ -378,7 +379,7 @@ static void SNWriteLog(NSString *line) {
     // 左上角标题（带版本号水印，方便肉眼确认装的是不是最新版）
     UILabel *title = [[UILabel alloc] init];
     title.tag = 100;
-    title.text = @"一键开播 · 定时下播  v1214";
+    title.text = @"一键开播 · 定时下播  v1216";
     title.font = [UIFont boldSystemFontOfSize:14];
     title.textColor = [UIColor colorWithRed:0.35 green:0.38 blue:0.44 alpha:1];
     [panel addSubview:title];
@@ -875,7 +876,7 @@ static void SNWriteLog(NSString *line) {
         : [UIColor colorWithRed:0.86 green:0.95 blue:0.90 alpha:1];
     if (self.collectMode) {
         [self loadPageBook];
-        SNWriteLog(@"【页面采集已开启】现在随便操作 TikTok，程序每 2 秒记一屏：有哪些文字、按钮和坐标（只记不点，不影响你玩）");
+        SNWriteLog(@"【页面采集已开启】自动运行照常进行，同时每 2 秒顺带记一屏：有哪些文字、按钮和坐标（采集不再中断自动开播）");
     } else {
         SNWriteLog([NSString stringWithFormat:@"【页面采集已关闭】共记录 %lu 个不同界面，已存页面图鉴",
                     (unsigned long)self.pageBook.count]);
@@ -1391,6 +1392,7 @@ static void SNWriteLog(NSString *line) {
            @"when": @[@"直播商品组合", @"LIVE product set"],
            @"forbidFlag": @"pickedSet",
            @"firstDot": @YES,
+           @"setDot": @YES,
            @"flagSet": @"pickedSet" },
 
         // 10) 已选中商品集 → 点底部「全部添加」
@@ -1403,7 +1405,8 @@ static void SNWriteLog(NSString *line) {
         @{ @"name": @"点全部添加", @"tag": @"add_all", @"cooldown": @6,
            @"when": @[@"全部添加", @"Add all"],
            @"requireFlag": @"pickedSet",
-           @"tapKeyword": @[@"全部添加", @"Add all"], @"minY": @0.80 },
+           @"tapKeyword": @[@"全部添加", @"Add all"], @"minY": @0.80,
+           @"setDot": @YES },   // 与圆圈共用 Lynx 可靠点击通道（先复位手势+专门驱动 LynxTouchHandler）
 
         // 11) 「结果 / 多少件商品已加入直播」页 → 点左上 <
         //     命中即视为商品已加好（didAddGoods 不可逆），此后绝不再返回去重加商品。
@@ -1565,6 +1568,18 @@ static void SNWriteLog(NSString *line) {
         } else {
             self.sameRuleTapCount = 1;
         }
+        // 关键自愈：用户明确「必须先点圆圈选中商品集，全部添加才可点；没选中时全部添加是禁用的」。
+        // 若「点全部添加」连点多次页面没变，说明圆圈其实没真正选中、按钮处于禁用态，
+        // 此时绝不能一直死点禁用的「全部添加」，必须清掉 pickedSet 回到规则9 重新点圆圈。
+        if ([tag isEqualToString:@"add_all"] && samePage && self.sameRuleTapCount >= 4) {
+            [self.adaptiveFlags removeObject:@"pickedSet"];
+            [self.ruleLastRun removeObjectForKey:@"pick_dot"];
+            self.lastAdaptiveTapTag = nil;
+            self.lastTapOcrText = nil;
+            SNWriteLog([NSString stringWithFormat:@"【圆圈未选中自愈】「全部添加」连续%ld次页面未变→判定圆圈未选中/按钮禁用，清 pickedSet 回到「选商品集圆圈」重选",
+                        (long)self.sameRuleTapCount]);
+            return;
+        }
         if (samePage && self.sameRuleTapCount >= 2) {
             self.tapStrategy = SNNextTapStrategy(self.tapStrategy);
             SNWriteLog([NSString stringWithFormat:@"「%@」连续%ld次点击页面未变，自动切换点击策略→策略%ld",
@@ -1575,7 +1590,13 @@ static void SNWriteLog(NSString *line) {
         self.lastTapOcrText = joined;
         self.lastAdaptiveTapTag = tag;
 
-        [self tapAtPoint:p];
+        // 选商品集圆圈走专用干净通道： Lynx 单选圆圈靠原生 touch 分发，
+        // 通用引擎会去直调/驱动那条 UILongPressGestureRecognizer 把它推到 Failed(5) 反而干扰选中。
+        if ([r[@"setDot"] boolValue]) {
+            [self snTapSetDotAtPoint:p inWindow:[self baseWindow]];
+        } else {
+            [self tapAtPoint:p];
+        }
         [self markTap];
         self.lastAdaptiveTapTime = now;   // 有真实点击，重置看门狗计时
         self.stuckRecoverCount = 0;
@@ -2190,31 +2211,9 @@ static void SNWriteLog(NSString *line) {
     // 每次心跳只刷新浮条倒计时（纯 UI，不抓屏不 OCR，几乎零开销）
     [self updateOverlayWithText:nil];
 
-    // 页面采集模式：每 2 秒全屏 OCR 一次，只记每个界面的文字和按钮坐标，绝不点击
-    if (self.collectMode) {
-        if (self.lastScanTime && [[NSDate date] timeIntervalSinceDate:self.lastScanTime] < 2.0) return;
-        self.lastScanTime = [NSDate date];
-        self.scanning = YES;
-        @autoreleasepool {
-            UIImage *img = [self captureScreenOnMain];
-            if (!img) { self.scanning = NO; return; }
-            CGSize imgSize = img.size;
-            __weak typeof(self) weakSelf = self;
-            dispatch_async(dispatch_get_global_queue(DISPATCH_QUEUE_PRIORITY_LOW, 0), ^{
-                @autoreleasepool {
-                    [weakSelf ocrImage:img centerOnly:NO completion:^(NSArray<NSDictionary *> *items) {
-                        dispatch_async(dispatch_get_main_queue(), ^{
-                            [weakSelf recordCollectPageWithItems:items text:@"" size:imgSize];
-                            [weakSelf refreshPanelInfo];
-                            weakSelf.scanning = NO;
-                        });
-                    }];
-                }
-            });
-        }
-        return;
-    }
-
+    // 页面采集模式：以前这里单独 return 把自动运行整个短路（用户开采集后程序就不走了）。
+    // 现在改为与自动运行共用同一条 OCR 通路：采集只「顺带记一屏」，绝不 return、绝不抢占，
+    // 采集开关开着时自动开播/讲解/下播照常运行，同时每屏都登记进页面图鉴。
     if (self.fused) return;
 
     // 测试版：点「一键开播」后延迟到点，启动自适应开播
@@ -2235,16 +2234,17 @@ static void SNWriteLog(NSString *line) {
     BOOL dueExplain = !chainActive && !self.adaptiveMode &&
         self.nextExplainDate && [[NSDate date] timeIntervalSinceDate:self.nextExplainDate] >= 0;
 
-    // 平时：没到违规检测时间、没到开关播时间、也没讲解任务 → 完全不 OCR，不占资源
-    if (!chainActive && !dueViolation && !dueFire && !explainActive && !dueExplain) return;
+    // 平时：没到违规检测时间、没到开关播时间、也没讲解任务、也没开采集 → 完全不 OCR，不占资源
+    if (!chainActive && !dueViolation && !dueFire && !explainActive && !dueExplain && !self.collectMode) return;
 
-    // 自适应重开 / 商品讲解时每 2 秒 OCR 一次，避免老 iPhone 连续抓屏卡顿
-    if ((self.adaptiveMode || explainActive) && self.lastScanTime &&
+    // 自适应重开 / 商品讲解 / 页面采集时每 2 秒 OCR 一次，避免老 iPhone 连续抓屏卡顿
+    if ((self.adaptiveMode || explainActive || self.collectMode) && self.lastScanTime &&
         [[NSDate date] timeIntervalSinceDate:self.lastScanTime] < 2.0) return;
     self.lastScanTime = [NSDate date];
 
-    // 只有「空闲 + 违规检测到期 + 没到开关播时间 + 没讲解」才只扫中间弹窗区；执行链时全屏识别按钮
-    BOOL centerOnly = (!chainActive && !dueFire && !explainActive && !dueExplain && dueViolation);
+    // 只有「空闲 + 违规检测到期 + 没到开关播时间 + 没讲解 + 没开采集」才只扫中间弹窗区；
+    // 执行链或采集时全屏识别按钮，保证采集能记全每一屏的文字和坐标
+    BOOL centerOnly = (!chainActive && !dueFire && !explainActive && !dueExplain && dueViolation && !self.collectMode);
     if (centerOnly) self.lastViolationScan = [NSDate date];
 
     self.scanning = YES;
@@ -2283,6 +2283,12 @@ static void SNWriteLog(NSString *line) {
                         if (![joined isEqualToString:weakSelf.lastLoggedOcr]) {
                             weakSelf.lastLoggedOcr = joined;
                             SNWriteLog([@"识别: " stringByAppendingString:joined]);
+                        }
+                        // 采集开关开着时，把本屏文字与每个按钮坐标顺带登记进页面图鉴，
+                        // 与自动运行共用这一次抓屏/OCR，不再单独 return 把自动运行短路
+                        if (weakSelf.collectMode) {
+                            [weakSelf recordCollectPageWithItems:clean text:joined size:imgSize];
+                            [weakSelf refreshPanelInfo];
                         }
                         [weakSelf handleItems:clean text:joined size:imgSize];
                         [weakSelf updateOverlayWithText:joined];
@@ -2852,6 +2858,137 @@ static void SNWriteLog(NSString *line) {
     // 返回 NO 让后续通用引擎（列表 cell 选中 / 手势 target 直调）和点击策略继续尝试。
     // 此前这里无条件 return YES，把手势直调整条通路挡死，导致 Lynx 页永远点不通。
     return NO;
+}
+
+// 「直播商品组合」页的两个关键按钮（商品集圆圈 + 底部「全部添加」）共用可靠点击通道。
+// 用户明确业务规则：必须先点圆圈选中商品集，「全部添加」才可点；没选中时全部添加是禁用的。
+// 1214 成功那次的决定性证据：「点全部添加」前通用引擎打出
+//   「通用点击·驱动识别器成功: LynxTouchHandler state=3 on HybridLynxView」
+//   即直接给 HybridLynxView 上的 LynxTouchHandler 喂完整 Began→Ended，让 Lynx 渲染树判定为真实 tap。
+// 12:52 失败那次的透视铁证：用户手点后 LynxTouchHandler 残留 state=2(Changed)、
+//   UILongPressGestureRecognizer 残留 state=5(Failed)，后续合成点击被卡住，
+//   从头到尾没出现「驱动识别器成功 LynxTouchHandler」，圆圈因此始终没选中。
+// 本通道确定性复刻成功路径：
+//   ① 先复位命中链所有手势的残留状态（清除 Changed/Failed 中间态）
+//   ② 发一遍干净合成触摸（Began→Moved→Ended，带 _path/_isTap）
+//   ③ 专门驱动 LynxTouchHandler 走到 Ended（不碰会 Failed 的 UILongPress）
+//   ④ 辅助功能激活兜底
+- (BOOL)snTapSetDotAtPoint:(CGPoint)point inWindow:(UIWindow *)win {
+    if (!win) return NO;
+    BOOL ih = self.iconBtn.hidden, ph = self.panel.hidden, lh = self.logPanel.hidden;
+    CGFloat ia = self.iconBtn.alpha, pa = self.panel.alpha, la = self.logPanel.alpha;
+    self.iconBtn.hidden = YES; self.panel.hidden = YES; self.logPanel.hidden = YES;
+    self.iconBtn.alpha = 0; self.panel.alpha = 0; self.logPanel.alpha = 0;
+    @try {
+        UIView *hit = [win hitTest:point withEvent:nil];
+        if (!hit) { SNWriteLog(@"Lynx按钮通道: 落点无命中view"); return NO; }
+        NSMutableArray *chain = [NSMutableArray array];
+        UIView *v = hit;
+        while (v) { [chain addObject:v]; v = v.superview; }
+        NSArray *touchPath = [[chain reverseObjectEnumerator] allObjects];
+
+        // ① 复位命中链所有手势的残留状态（Changed=2 / Failed=5 / Ended=3 等），
+        //    否则 LynxTouchHandler 卡在中间态，后续合成触摸无法走完一次完整 tap。
+        for (UIView *a in chain) {
+            for (UIGestureRecognizer *g in a.gestureRecognizers) {
+                if (g.state != UIGestureRecognizerStatePossible) {
+                    @try { [g reset]; } @catch (NSException *e) {}
+                }
+            }
+        }
+
+        // ② 专门驱动 LynxTouchHandler（1214 成功路径的决定性一步）：
+        //    给它喂同一套 Began→Moved→Ended，让它走到 state=3(Ended) 触发 Lynx 内部点击。
+        //    跳过名字含 ScrollView/DragAutoScroll 的滚动识别器，也绝不碰 UILongPressGestureRecognizer。
+        //    必须先做这一步且成功即返回：单选圆圈若连点两次，第二次会把它取消选中。
+        BOOL droveLynx = NO;
+        for (UIView *a in chain) {
+            for (UIGestureRecognizer *g in a.gestureRecognizers) {
+                NSString *gcls = NSStringFromClass(g.class);
+                if (!g.enabled) continue;
+                if ([gcls containsString:@"Lynx"] &&
+                    ![gcls containsString:@"ScrollView"] &&
+                    ![gcls containsString:@"DragAutoScroll"]) {
+                    @try { [g reset]; } @catch (NSException *e) {}
+                    NSInteger tid2 = (NSInteger)(arc4random_uniform(100000) + 1);
+                    double t1 = NSProcessInfo.processInfo.systemUptime;
+                    UITouch *gt = [self snTouchAt:point inWindow:win view:hit
+                                            phase:UITouchPhaseBegan identifier:tid2];
+                    @try { [gt setValue:touchPath forKey:@"_path"]; } @catch (NSException *e) {}
+                    NSSet *gts = [NSSet setWithObject:gt];
+                    UIEvent *gev = [self snEventWithTouches:gts inWindow:win];
+                    @try {
+                        [gt setValue:@(t1) forKey:@"_timestamp"];
+                        [g touchesBegan:gts withEvent:gev];
+                        [gt setValue:@(UITouchPhaseMoved) forKey:@"_phase"];
+                        [gt setValue:@(t1 + 0.02) forKey:@"_timestamp"];
+                        [g touchesMoved:gts withEvent:gev];
+                        [gt setValue:@(UITouchPhaseEnded) forKey:@"_phase"];
+                        [gt setValue:@(t1 + 0.08) forKey:@"_timestamp"];
+                        [g touchesEnded:gts withEvent:gev];
+                    } @catch (NSException *e) { continue; }
+                    NSInteger st = g.state;
+                    if (st == UIGestureRecognizerStateEnded || st == UIGestureRecognizerStateChanged) {
+                        droveLynx = YES;
+                        SNWriteLog([NSString stringWithFormat:@"Lynx按钮·驱动识别器成功: %@ state=%ld on %@ (%.0f,%.0f)",
+                                    gcls, (long)st, NSStringFromClass(a.class), point.x, point.y]);
+                    } else {
+                        SNWriteLog([NSString stringWithFormat:@"Lynx按钮·驱动识别器未触发: %@ state=%ld on %@",
+                                    gcls, (long)st, NSStringFromClass(a.class)]);
+                    }
+                }
+            }
+        }
+        if (droveLynx) return YES;
+
+        // ③ 驱动 LynxTouchHandler 未成功：兜底发一遍干净合成触摸（Began→Moved→Ended，带 _path/_isTap）
+        NSInteger tid = (NSInteger)(arc4random_uniform(100000) + 1);
+        double t0 = NSProcessInfo.processInfo.systemUptime;
+        UITouch *touch = [self snTouchAt:point inWindow:win view:hit
+                                   phase:UITouchPhaseBegan identifier:tid];
+        @try { [touch setValue:touchPath forKey:@"_path"]; } @catch (NSException *e) {}
+        @try { [touch setValue:@(YES) forKey:@"_isTap"]; } @catch (NSException *e) {}
+        [touch setValue:@(t0) forKey:@"_timestamp"];
+        NSSet *touches = [NSSet setWithObject:touch];
+        UIEvent *event = [self snEventWithTouches:touches inWindow:win];
+        @try { [event setValue:@{ NSStringFromClass(hit.class): touches } forKey:@"_touchesForView"]; } @catch (NSException *e) {}
+        [[UIApplication sharedApplication] sendEvent:event];                    // Began
+        [touch setValue:@(UITouchPhaseMoved) forKey:@"_phase"];
+        [touch setValue:@(t0 + 0.02) forKey:@"_timestamp"];
+        [[UIApplication sharedApplication] sendEvent:event];                    // Moved
+        [touch setValue:@(UITouchPhaseEnded) forKey:@"_phase"];
+        [touch setValue:@(t0 + 0.08) forKey:@"_timestamp"];
+        [[UIApplication sharedApplication] sendEvent:event];                    // Ended
+
+        // ④ 辅助功能激活兜底（找 frame 覆盖落点的可访问元素）
+        for (UIView *a in chain) {
+            NSArray *axEls = nil;
+            @try { axEls = a.accessibilityElements; } @catch (NSException *e) {}
+            for (id el in axEls) {
+                if (![el respondsToSelector:@selector(accessibilityActivate)]) continue;
+                CGRect af = CGRectZero;
+                @try { af = [el accessibilityFrame]; } @catch (NSException *e) {}
+                if (!CGRectIsEmpty(af) && CGRectContainsPoint(af, point)) {
+                    BOOL act = NO;
+                    @try { act = [el accessibilityActivate]; } @catch (NSException *e) {}
+                    if (act) {
+                        SNWriteLog([NSString stringWithFormat:@"Lynx按钮·辅助激活成功: %@ on %@ (%.0f,%.0f)",
+                                    NSStringFromClass([el class]), NSStringFromClass(a.class), point.x, point.y]);
+                        return YES;
+                    }
+                }
+            }
+        }
+        SNWriteLog([NSString stringWithFormat:@"Lynx按钮·合成触摸已发(未驱动到Lynx手势): hit=%@ (%.0f,%.0f)",
+                    NSStringFromClass(hit.class), point.x, point.y]);
+        return YES;
+    } @catch (NSException *ex) {
+        SNWriteLog([NSString stringWithFormat:@"Lynx按钮通道异常: %@", ex.reason]);
+        return NO;
+    } @finally {
+        self.iconBtn.hidden = ih; self.panel.hidden = ph; self.logPanel.hidden = lh;
+        self.iconBtn.alpha = ia; self.panel.alpha = pa; self.logPanel.alpha = la;
+    }
 }
 
 // 通用点击引擎：TikTok 开播链路里的自定义按钮（拍摄页「直播」、开播准备页「企业」、
