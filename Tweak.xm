@@ -2,29 +2,63 @@
 #import <Vision/Vision.h>
 
 // ============================================================
-//  TikTok 自动上下播 —— 定时关播/重开 + 违规熔断（中/英/泰三语通用版）
+//  TikTok 自动循环开播/下播 + 违规熔断 + 商品讲解（中文界面，文字识别自适应）
 //
-//  用法：注入一次后，屏幕右侧有个小圆图标，点它展开精致面板：
-//        填「多少分钟后下播」「多少分钟后重开」（分钟，须大于下播），
-//        点保存后按右上角 × 收起面板。
-//        你自己手动开播 → 到点自动下播 → 到点自动重开 → 循环。
-//        一旦屏幕出现违规字样 → 点确定 → 立即下播并彻底停止，
-//        不再自动上播，直到你点小图标手动重新启用。
+//  【测试版 kSNTestMode = YES】快速验证整条闭环：
+//        点「▶ 一键开播」后 10 秒进入开播 → 开播后 1 分钟下播 →
+//        下播后 30 秒循环重开；讲解间隔缩短，1 分钟内可测到「首次讲解」和
+//        「重复讲解」两种动作。测试通过后把 kSNTestMode 改回 NO 即为正式版。
+//
+//  正式版参数（kSNTestMode = NO）：
+//        ① 默认：下播 3 小时 40~50 分（分钟随机）、下播后 1~5 分随机重开、
+//           循环 99 次（每循环一次减 1），这些都能手动改；
+//        ② 点绿色「▶ 一键开播」→ 程序按屏幕文字自动走完整套开播流程
+//           （点+ → 直播 → 企业/TikTok Shop → 加商品 → 检查序号1 2 3 →
+//            完成 → 开启直播），不固定顺序，靠认字判断页面；
+//        ③ 开播成功后自动「商品讲解」（每小时一次）：
+//           · 首次讲解：点底部购物袋 → 认准序号 1 → 点「讲解」→ 点空白处收起；
+//           · 重复讲解（开播那次已打开讲解，按钮显示「取消讲解」）：
+//             点底部购物袋 → 认准序号 1 → 点「取消讲解」→ 再点「讲解」→ 点空白处收起；
+//        ④ 到点自动下播（右上开关 + 立即结束）→ 等 1~5 分 → 自动循环再开播；
+//        ⑤ 一旦屏幕出现违规字样 → 点 X 或确定 → 下播 → 彻底停止循环，
+//           面板显示「违规中 · 循环停止」，点「▶ 一键开播」才重新开始。
+//        右上角 × 收起面板；「立即测识别」点一下当场看认出的中文。
 //
 //  平时每 15 分钟只扫一次中间弹窗区查违规，几乎不占资源。
 // ============================================================
 
 #pragma mark - 可调参数（真机调试主要改这里）
 
+// ===== 测试版开关：YES=快速测试参数；正式使用改回 NO =====
+static BOOL kSNTestMode            = YES;
+static NSTimeInterval kSNOpenDelay       = 10.0;  // 测试版：点「一键开播」后延迟 10 秒进入开播
+static double kSNTestCloseMin      = 1.0;    // 测试版：开播后 1 分钟下播
+static NSTimeInterval kSNTestReopenSec   = 30.0;  // 测试版：下播后 30 秒循环重开
+static NSTimeInterval kSNTestExplainGap  = 20.0;  // 测试版：每 20 秒讲解一次（可测到首次+重复）
+
 static NSTimeInterval kSNHeartbeat      = 1.0;    // 心跳：每秒刷新倒计时/判断到点，不 OCR
 static NSTimeInterval kSNViolationGap   = 900.0;  // 违规检测：每 15 分钟扫一次（只扫中间弹窗区）
+static NSTimeInterval kSNExplainGap     = 3600.0; // 正式版商品讲解：每小时执行一次
+static NSTimeInterval kSNExplainDelay   = 6.0;    // 开播成功后延迟几秒再执行第一次讲解（防连续操作卡）
 static NSTimeInterval kSNTapGap         = 1.5;    // 两次点击最小间隔，防连点
-static double kSNDefaultCloseMin      = 120.0;   // 默认下播：120 分钟后
-static double kSNDefaultReopenGapMin  = 6.0;     // 默认重开比下播晚 6 分钟
+static double kSNDefaultCloseHour     = 3.0;     // 默认下播：3 小时
+static double kSNDefaultCloseMinLo    = 40.0;    // 默认下播分钟随机下限 40
+static double kSNDefaultCloseMinHi    = 50.0;    // 默认下播分钟随机上限 50
+static double kSNDefaultReopenLo      = 1.0;     // 下播后自动重开等待随机下限 1 分钟
+static double kSNDefaultReopenHi      = 5.0;     // 下播后自动重开等待随机上限 5 分钟
+static NSInteger kSNDefaultLoopCount  = 99;      // 默认循环 99 次
 
-static NSString * const kSNCloseKey   = @"sn_close_min";
-static NSString * const kSNReopenKey  = @"sn_reopen_min";
-static NSString * const kSNFusedKey   = @"sn_fused";
+static NSString * const kSNCloseHourKey = @"sn_close_hour";  // 下播小时（默认 3）
+static NSString * const kSNCloseMinKey  = @"sn_close_min";   // 下播分钟（留空=随机40~50）
+static NSString * const kSNReopenMinKey = @"sn_reopen_min";  // 下播后重开等待分钟（留空=随机1~5）
+static NSString * const kSNLoopLeftKey  = @"sn_loop_left";   // 剩余循环次数
+static NSString * const kSNFusedKey     = @"sn_fused";
+
+// 生成 [lo, hi] 之间的随机整数（用于默认分钟随机）
+static double SNRandRange(double lo, double hi) {
+    if (hi < lo) hi = lo;
+    return lo + (double)arc4random_uniform((uint32_t)(hi - lo + 1));
+}
 
 // 纯图标按钮的归一化坐标 (x,y)：0=左/上，1=右/下。真机若点不准，微调这几个数
 static CGPoint const kSNPointPower    = {0.95, 0.095};  // 直播中右上角电源开关
@@ -32,9 +66,11 @@ static CGPoint const kSNPointCloseX   = {0.06, 0.105};  // 总结页左上角 X
 static CGPoint const kSNPointPlus     = {0.50, 0.945};  // 主页底部中间 +
 static CGPoint const kSNPointDot      = {0.085, 0.25};  // 商品集 A 左边红色圆点
 static CGPoint const kSNPointBack     = {0.05, 0.085};  // 左上角 ＜
-static CGPoint const kSNPointOutside  = {0.50, 0.25};   // 白色商品框外的空白背景
 // 关播确认弹窗右下「立即结束 / จบตอนนี้」按钮的兜底坐标（仅 OCR 完全认不出时用）
 static CGPoint const kSNPointEndNow   = {0.70, 0.59};
+// 商品讲解：直播画面底部工具栏「购物袋」图标；点弹窗上方空白处收起商品面板
+static CGPoint const kSNPointBag      = {0.60, 0.91};
+static CGPoint const kSNPointOutside  = {0.30, 0.22};
 
 // 违规关键词（出现即熔断）—— 中/英/泰三语
 static NSArray<NSString *> *SNViolationWords(void) {
@@ -97,6 +133,13 @@ static void SNWriteLog(NSString *line) {
 @property (nonatomic, assign) BOOL     fused;           // 违规熔断标志
 @property (nonatomic, assign) BOOL     fuseAfterClose;  // 违规下播完成后是否熔断
 @property (nonatomic, strong) NSArray<NSDictionary *> *chain;
+@property (nonatomic, assign) BOOL     adaptiveMode;      // YES=重开用「文字识别自适应」引擎
+@property (nonatomic, copy)   NSString *lastRuleTag;      // 自适应：上一条执行的规则名
+@property (nonatomic, strong) NSDate  *lastRuleTime;      // 自适应：上一条执行时刻
+@property (nonatomic, assign) BOOL     goodsAdded;        // 自适应：本轮重开商品是否已添加完成
+@property (nonatomic, strong) NSMutableSet<NSString *> *adaptiveFlags; // 自适应状态标记（如 pickedSet）
+@property (nonatomic, strong) NSMutableDictionary<NSString *, NSDate *> *ruleLastRun; // 各规则上次执行时刻（防重复点）
+@property (nonatomic, strong) NSDate  *lastScanTime;      // 自适应：上次 OCR 时刻（节流防卡）
 @property (nonatomic, assign) NSInteger stepIndex;
 @property (nonatomic, strong) NSDate  *stepEnterTime;
 @property (nonatomic, strong) NSDate  *lastTapTime;
@@ -111,11 +154,23 @@ static void SNWriteLog(NSString *line) {
 @property (nonatomic, strong) UILabel  *diagLabel;        // 诊断：最近 OCR + 最近点击
 @property (nonatomic, copy)   NSString *lastOcrText;      // 诊断：最近识别文字
 @property (nonatomic, copy)   NSString *lastTapInfo;      // 诊断：最近点击详情
-@property (nonatomic, strong) UITextField *closeField;    // 下播分钟输入
-@property (nonatomic, strong) UITextField *reopenField;   // 重开分钟输入
-@property (nonatomic, strong) UIButton *saveBtn;          // 保存并开始
-@property (nonatomic, strong) UIButton *reenableBtn;      // 熔断后重新启用
-@property (nonatomic, strong) UIButton *testBtn;          // 手动「立即测识别」
+@property (nonatomic, assign) NSInteger loopLeft;          // 剩余循环次数（默认 99，每轮减 1）
+@property (nonatomic, assign) double    nextCloseMin;      // 本轮实际下播总分钟（开播成功时锁定，避免随机漂移）
+@property (nonatomic, assign) double    nextReopenMin;     // 本轮实际重开等待分钟（下播完成时锁定）
+// 商品讲解子流程：0=空闲, 1=待点购物袋, 2=待点序号1「取消讲解」(仅重复), 3=待点序号1「讲解」, 4=待点空白处收起
+@property (nonatomic, assign) NSInteger explainPhase;
+@property (nonatomic, assign) BOOL     explainFirstDone;   // 本轮直播首次讲解是否已完成（决定下次是否「重复讲解」）
+@property (nonatomic, strong) NSDate  *nextExplainDate;    // 下一次讲解时刻（开播后马上，之后每小时/测试版20秒）
+@property (nonatomic, strong) NSDate  *explainEnterTime;   // 当前讲解步骤进入时刻（超时保护）
+@property (nonatomic, copy)   NSString *explainStatus;     // 面板显示的讲解状态
+@property (nonatomic, strong) NSDate  *pendingOpenDate;    // 测试版：点一键开播后延迟 10 秒进入开播的时刻
+@property (nonatomic, strong) UITextField *closeHourField; // 下播：小时输入（默认 3）
+@property (nonatomic, strong) UITextField *closeField;     // 下播：分钟输入（留空=随机40~50）
+@property (nonatomic, strong) UITextField *reopenField;    // 下播后重开等待分钟（留空=随机1~5）
+@property (nonatomic, strong) UITextField *loopField;      // 循环次数（默认 99）
+@property (nonatomic, strong) UIButton *saveBtn;           // 「▶ 一键开播」（复用旧属性名）
+@property (nonatomic, strong) UIButton *reenableBtn;       // 熔断后重新启用
+@property (nonatomic, strong) UIButton *testBtn;           // 手动「立即测识别」
 + (instancetype)shared;
 - (void)scheduleScan;
 @end
@@ -128,33 +183,38 @@ static void SNWriteLog(NSString *line) {
     dispatch_once(&once, ^{
         e = [[self alloc] init];
         e.fused = [NSUserDefaults.standardUserDefaults boolForKey:kSNFusedKey];
+        NSInteger left = [NSUserDefaults.standardUserDefaults integerForKey:kSNLoopLeftKey];
+        e.loopLeft = left > 0 ? left : kSNDefaultLoopCount;
     });
     return e;
 }
 
-- (double)closeMin {
-    double m = [NSUserDefaults.standardUserDefaults doubleForKey:kSNCloseKey];
-    return m > 0 ? m : kSNDefaultCloseMin;
+// 默认下播总分钟 = 小时*60 + (填的分钟 或 随机 40~50)
+- (double)defaultCloseTotalMin {
+    NSUserDefaults *d = NSUserDefaults.standardUserDefaults;
+    double hour = [d doubleForKey:kSNCloseHourKey];
+    if (hour <= 0) hour = kSNDefaultCloseHour;
+    double min = [d doubleForKey:kSNCloseMinKey];
+    if (min <= 0) min = SNRandRange(kSNDefaultCloseMinLo, kSNDefaultCloseMinHi);
+    return hour * 60.0 + min;
 }
-- (double)reopenMin {
-    double m = [NSUserDefaults.standardUserDefaults doubleForKey:kSNReopenKey];
-    double c = [self closeMin];
-    return m > c ? m : c + kSNDefaultReopenGapMin;   // 保证重开晚于下播
+// 默认下播后重开等待分钟 = 填的分钟 或 随机 1~5
+- (double)defaultReopenWaitMin {
+    double m = [NSUserDefaults.standardUserDefaults doubleForKey:kSNReopenMinKey];
+    return m > 0 ? m : SNRandRange(kSNDefaultReopenLo, kSNDefaultReopenHi);
 }
+- (double)closeMin { return self.nextCloseMin > 0 ? self.nextCloseMin : [self defaultCloseTotalMin]; }
+- (double)reopenMin { return self.nextReopenMin > 0 ? self.nextReopenMin : [self defaultReopenWaitMin]; }
 
 - (void)scheduleScan {
     if (self.timer.valid) return;
     if (!self.cycleStart) self.cycleStart = [NSDate date];
-    if (!self.nextFireDate) {
-        self.nextFireDate = [self.cycleStart dateByAddingTimeInterval:[self closeMin] * 60.0];
-        self.nextIsClose = YES;
-    }
     [self ensureOverlay];
     self.timer = [NSTimer scheduledTimerWithTimeInterval:kSNHeartbeat
                                                  target:self selector:@selector(scanOnce)
                                                userInfo:nil repeats:YES];
-    SNWriteLog([NSString stringWithFormat:@"启动：%.0f 分钟后下播 / %.0f 分钟后重开%s",
-                [self closeMin], [self reopenMin], self.fused ? "（当前已熔断）" : ""]);
+    SNWriteLog([NSString stringWithFormat:@"启动：默认 %.0f 分钟后下播、下播后 1~5 分随机循环开播、共 %ld 次，点「一键开播」开始%@",
+                [self defaultCloseTotalMin], (long)self.loopLeft, self.fused ? "（当前已熔断）" : ""]);
 }
 
 #pragma mark - 浮条 UI
@@ -206,7 +266,7 @@ static void SNWriteLog(NSString *line) {
     // 左上角标题
     UILabel *title = [[UILabel alloc] init];
     title.tag = 100;
-    title.text = @"自动上下播";
+    title.text = @"一键开播 · 定时下播";
     title.font = [UIFont boldSystemFontOfSize:14];
     title.textColor = [UIColor colorWithRed:0.35 green:0.38 blue:0.44 alpha:1];
     [panel addSubview:title];
@@ -222,87 +282,140 @@ static void SNWriteLog(NSString *line) {
     [xbtn addTarget:self action:@selector(closePanel) forControlEvents:UIControlEventTouchUpInside];
     [panel addSubview:xbtn];
 
-    // 状态条（倒计时 / 熔断）
+    // 状态条（正在开播 / 下播倒计时 / 熔断）
     UILabel *status = [[UILabel alloc] init];
     status.backgroundColor = [UIColor colorWithRed:0.96 green:0.98 blue:0.96 alpha:1];
     status.layer.cornerRadius = 10;
     status.font = [UIFont boldSystemFontOfSize:12];
-    status.numberOfLines = 2;   // 两行：下播倒计时 + 重开倒计时
+    status.numberOfLines = 2;
     status.textColor = [UIColor colorWithRed:0.12 green:0.52 blue:0.28 alpha:1];
     status.textAlignment = NSTextAlignmentCenter;
     [panel addSubview:status];
     self.statusLabel = status;
 
-    // 输入区浅灰卡片
+    // 下播时间输入区浅灰卡片
     UIView *card = [[UIView alloc] init];
     card.tag = 102;
     card.backgroundColor = [UIColor colorWithRed:0.96 green:0.97 blue:0.98 alpha:1];
     card.layer.cornerRadius = 14;
     [panel addSubview:card];
 
-    // 下播行
+    // 标题行「下播时间」
     UILabel *l1 = [[UILabel alloc] init];
     l1.tag = 103;
-    l1.text = @"分钟后下播";
-    l1.font = [UIFont systemFontOfSize:14];
+    l1.text = @"下播时间";
+    l1.font = [UIFont boldSystemFontOfSize:14];
     l1.textColor = [UIColor colorWithRed:0.22 green:0.25 blue:0.30 alpha:1];
     [card addSubview:l1];
+
+    // 小时输入
+    UITextField *fh = [[UITextField alloc] init];
+    fh.tag = 108;
+    fh.keyboardType = UIKeyboardTypeNumberPad;
+    fh.textAlignment = NSTextAlignmentCenter;
+    fh.font = [UIFont boldSystemFontOfSize:16];
+    fh.backgroundColor = [UIColor colorWithRed:0.99 green:0.80 blue:0.48 alpha:1];
+    fh.layer.cornerRadius = 10;
+    fh.textColor = [UIColor colorWithRed:0.50 green:0.28 blue:0.02 alpha:1];
+    fh.placeholder = @"时";
+    [card addSubview:fh];
+    self.closeHourField = fh;
+
+    UILabel *unitH = [[UILabel alloc] init];
+    unitH.tag = 109;
+    unitH.text = @"小时";
+    unitH.font = [UIFont systemFontOfSize:13];
+    unitH.textColor = [UIColor colorWithRed:0.35 green:0.38 blue:0.44 alpha:1];
+    [card addSubview:unitH];
+
+    // 分钟输入（留空=随机 40~50）
     UITextField *f1 = [[UITextField alloc] init];
     f1.tag = 104;
-    f1.keyboardType = UIKeyboardTypeDecimalPad;
+    f1.keyboardType = UIKeyboardTypeNumberPad;
     f1.textAlignment = NSTextAlignmentCenter;
     f1.font = [UIFont boldSystemFontOfSize:16];
     f1.backgroundColor = [UIColor colorWithRed:0.66 green:0.88 blue:0.68 alpha:1];
     f1.layer.cornerRadius = 10;
     f1.textColor = [UIColor colorWithRed:0.10 green:0.40 blue:0.20 alpha:1];
-    f1.placeholder = @"分钟";
+    f1.placeholder = @"随机";
     [card addSubview:f1];
     self.closeField = f1;
 
-    // 重开行
+    UILabel *unitM = [[UILabel alloc] init];
+    unitM.tag = 110;
+    unitM.text = @"分(随机40-50)";
+    unitM.font = [UIFont systemFontOfSize:12];
+    unitM.textColor = [UIColor colorWithRed:0.35 green:0.38 blue:0.44 alpha:1];
+    [card addSubview:unitM];
+
+    // 第二行：下播后重开等待分钟（留空=随机 1~5）
     UILabel *l2 = [[UILabel alloc] init];
-    l2.tag = 105;
-    l2.text = @"分钟后重开";
-    l2.font = [UIFont systemFontOfSize:14];
+    l2.tag = 111;
+    l2.text = @"下播后重开等待";
+    l2.font = [UIFont boldSystemFontOfSize:13];
     l2.textColor = [UIColor colorWithRed:0.22 green:0.25 blue:0.30 alpha:1];
     [card addSubview:l2];
     UITextField *f2 = [[UITextField alloc] init];
     f2.tag = 106;
-    f2.keyboardType = UIKeyboardTypeDecimalPad;
+    f2.keyboardType = UIKeyboardTypeNumberPad;
     f2.textAlignment = NSTextAlignmentCenter;
     f2.font = [UIFont boldSystemFontOfSize:16];
     f2.backgroundColor = [UIColor colorWithRed:0.99 green:0.80 blue:0.48 alpha:1];
     f2.layer.cornerRadius = 10;
     f2.textColor = [UIColor colorWithRed:0.50 green:0.28 blue:0.02 alpha:1];
-    f2.placeholder = @"分钟";
+    f2.placeholder = @"随机";
     [card addSubview:f2];
     self.reopenField = f2;
+    UILabel *unitR = [[UILabel alloc] init];
+    unitR.tag = 112;
+    unitR.text = @"分钟后自动循环开播（留空随机1-5）";
+    unitR.font = [UIFont systemFontOfSize:12];
+    unitR.textColor = [UIColor colorWithRed:0.35 green:0.38 blue:0.44 alpha:1];
+    [card addSubview:unitR];
+
+    // 第三行：循环次数（默认 99，每循环一次减 1）
+    UILabel *l3 = [[UILabel alloc] init];
+    l3.tag = 113;
+    l3.text = @"循环次数";
+    l3.font = [UIFont boldSystemFontOfSize:13];
+    l3.textColor = [UIColor colorWithRed:0.22 green:0.25 blue:0.30 alpha:1];
+    [card addSubview:l3];
+    UITextField *f3 = [[UITextField alloc] init];
+    f3.tag = 114;
+    f3.keyboardType = UIKeyboardTypeNumberPad;
+    f3.textAlignment = NSTextAlignmentCenter;
+    f3.font = [UIFont boldSystemFontOfSize:16];
+    f3.backgroundColor = [UIColor colorWithRed:0.86 green:0.91 blue:0.99 alpha:1];
+    f3.layer.cornerRadius = 10;
+    f3.textColor = [UIColor colorWithRed:0.16 green:0.36 blue:0.72 alpha:1];
+    f3.placeholder = @"99";
+    [card addSubview:f3];
+    self.loopField = f3;
+    UILabel *unitL = [[UILabel alloc] init];
+    unitL.tag = 115;
+    unitL.text = @"次（默认99，默认循环，每轮减1）";
+    unitL.font = [UIFont systemFontOfSize:12];
+    unitL.textColor = [UIColor colorWithRed:0.35 green:0.38 blue:0.44 alpha:1];
+    [card addSubview:unitL];
 
     // 键盘「完成」工具条
     UIToolbar *tb = [[UIToolbar alloc] initWithFrame:CGRectMake(0, 0, 0, 40)];
     UIBarButtonItem *flex = [[UIBarButtonItem alloc] initWithBarButtonSystemItem:UIBarButtonSystemItemFlexibleSpace target:nil action:nil];
     UIBarButtonItem *done = [[UIBarButtonItem alloc] initWithTitle:@"完成" style:UIBarButtonItemStyleDone target:self action:@selector(dismissKeyboard)];
     tb.items = @[flex, done];
+    fh.inputAccessoryView = tb;
     f1.inputAccessoryView = tb;
     f2.inputAccessoryView = tb;
+    f3.inputAccessoryView = tb;
 
-    // 提示小字
-    UILabel *tip = [[UILabel alloc] init];
-    tip.tag = 107;
-    tip.text = @"重开须晚于下播，可填小数；从现在计时";
-    tip.font = [UIFont systemFontOfSize:11];
-    tip.textColor = [UIColor colorWithRed:0.55 green:0.58 blue:0.63 alpha:1];
-    tip.textAlignment = NSTextAlignmentCenter;
-    [card addSubview:tip];
-
-    // 绿色「保存并开始」按钮
+    // 绿色「▶ 一键开播」大按钮：点它自动加产品 + 开播 + 循环
     UIButton *save = [UIButton buttonWithType:UIButtonTypeCustom];
-    save.backgroundColor = [UIColor colorWithRed:0.62 green:0.86 blue:0.63 alpha:1];
+    save.backgroundColor = [UIColor colorWithRed:0.20 green:0.72 blue:0.36 alpha:1];
     save.layer.cornerRadius = 12;
-    [save setTitle:@"保存并开始" forState:UIControlStateNormal];
-    [save setTitleColor:[UIColor colorWithRed:0.10 green:0.40 blue:0.18 alpha:1] forState:UIControlStateNormal];
+    [save setTitle:@"▶ 一键开播（自动循环）" forState:UIControlStateNormal];
+    [save setTitleColor:[UIColor whiteColor] forState:UIControlStateNormal];
     save.titleLabel.font = [UIFont boldSystemFontOfSize:15];
-    [save addTarget:self action:@selector(saveSettings) forControlEvents:UIControlEventTouchUpInside];
+    [save addTarget:self action:@selector(startOneClickOpen) forControlEvents:UIControlEventTouchUpInside];
     [panel addSubview:save];
     self.saveBtn = save;
 
@@ -360,30 +473,43 @@ static void SNWriteLog(NSString *line) {
     // 小圆图标：右侧靠上
     self.iconBtn.frame = CGRectMake(w - 50, h * 0.22, 36, 36);
 
-    // 面板：居中，宽 w-40，高 470（增高容纳「立即测识别」按钮与诊断区）
+    // 面板：居中，宽 w-40，高 540（容纳下播时间/重开等待/循环次数三行 + 按钮 + 诊断）
     CGFloat pw = w - 40;
-    CGFloat ph = 470;
-    self.panel.frame = CGRectMake(20, (h - ph) * 0.38, pw, ph);
+    CGFloat ph = 540;
+    self.panel.frame = CGRectMake(20, (h - ph) * 0.35, pw, ph);
 
-    [self.panel viewWithTag:100].frame = CGRectMake(18, 16, 160, 24);       // 标题
+    [self.panel viewWithTag:100].frame = CGRectMake(18, 16, 240, 24);       // 标题
     [self.panel viewWithTag:101].frame = CGRectMake(pw - 48, 12, 32, 32);   // X
-    self.statusLabel.frame = CGRectMake(16, 50, pw - 32, 48);   // 两行倒计时
+    self.statusLabel.frame = CGRectMake(16, 50, pw - 32, 50);   // 两行状态
 
     UIView *card = [self.panel viewWithTag:102];
-    card.frame = CGRectMake(16, 108, pw - 32, 140);
-    CGFloat fieldW = 108;
-    CGFloat fx = pw - 32 - fieldW - 12;
-    [card viewWithTag:103].frame = CGRectMake(14, 16, fx - 22, 28);   // 下播标签
-    [card viewWithTag:104].frame = CGRectMake(fx, 10, fieldW, 34);    // 下播输入框
-    [card viewWithTag:105].frame = CGRectMake(14, 68, fx - 22, 28);   // 重开标签
-    [card viewWithTag:106].frame = CGRectMake(fx, 62, fieldW, 34);    // 重开输入框
-    [card viewWithTag:107].frame = CGRectMake(10, 110, pw - 52, 22);  // 提示
+    card.frame = CGRectMake(16, 110, pw - 32, 216);
+    CGFloat fw = 70;    // 输入框宽
+    CGFloat fx = pw - 32 - fw - 12;   // 输入框右对齐 x
+    CGFloat labelW = fx - 22;
 
-    self.saveBtn.frame = CGRectMake(16, 256, pw - 32, 44);
-    self.reenableBtn.frame = CGRectMake(16, 256, pw - 32, 44);
-    self.testBtn.frame = CGRectMake(16, 308, pw - 32, 34);
-    self.stepLabel.frame = CGRectMake(16, 348, pw - 32, 20);
-    self.diagLabel.frame = CGRectMake(16, 372, pw - 32, 86);
+    // 第一行：下播时间（标签 + 小时框/时 + 分钟框/分）
+    [card viewWithTag:103].frame = CGRectMake(14, 10, 120, 24);             // 「下播时间」
+    [card viewWithTag:108].frame = CGRectMake(14, 40, 54, 34);              // 小时框
+    [card viewWithTag:109].frame = CGRectMake(70, 44, 28, 26);              // 「小时」
+    [card viewWithTag:104].frame = CGRectMake(102, 40, 54, 34);             // 分钟框
+    [card viewWithTag:110].frame = CGRectMake(160, 44, 132, 26);            // 「分（留空随机40-50）」
+
+    // 第二行：下播后重开等待
+    [card viewWithTag:111].frame = CGRectMake(14, 86, 150, 24);             // 「下播后重开等待」
+    [card viewWithTag:106].frame = CGRectMake(fx, 82, fw, 34);              // 重开等待框
+    [card viewWithTag:112].frame = CGRectMake(14, 118, pw - 56, 20);        // 「分钟（留空随机1-5）」
+
+    // 第三行：循环次数
+    [card viewWithTag:113].frame = CGRectMake(14, 146, 120, 24);            // 「循环次数」
+    [card viewWithTag:114].frame = CGRectMake(fx, 142, fw, 34);             // 循环次数框
+    [card viewWithTag:115].frame = CGRectMake(14, 180, pw - 56, 20);        // 「次（默认99，默认循环）」
+
+    self.saveBtn.frame = CGRectMake(16, 340, pw - 32, 48);    // ▶ 一键开播
+    self.reenableBtn.frame = CGRectMake(16, 340, pw - 32, 48);
+    self.testBtn.frame = CGRectMake(16, 396, pw - 32, 34);
+    self.stepLabel.frame = CGRectMake(16, 436, pw - 32, 20);
+    self.diagLabel.frame = CGRectMake(16, 460, pw - 32, 68);
 }
 
 - (void)ensureOverlay {
@@ -418,32 +544,47 @@ static void SNWriteLog(NSString *line) {
 }
 
 - (NSString *)stateLine {
-    if (self.fused) return @"已因违规停止\n不再自动开播";
+    NSString *tag = kSNTestMode ? @"【测试版】" : @"";
+    if (self.fused) return [NSString stringWithFormat:@"%@违规中 · 循环停止\n点「一键开播」重新开始", tag];
     NSDate *now = [NSDate date];
-    // 状态必须由「真实流程」驱动，绝不能按过了下播时间就报「已下播」（图1 的 bug）
+    if (self.pendingOpenDate) {
+        NSTimeInterval remain = [self.pendingOpenDate timeIntervalSinceDate:now];
+        return [NSString stringWithFormat:@"%@%.0f 秒后进入开播…", tag, remain > 0 ? ceil(remain) : 0];
+    }
+    // 状态必须由「真实流程」驱动，绝不按时间推算误报
+    if (self.adaptiveMode) {
+        return [NSString stringWithFormat:@"%@正在自动开播…(循环剩%ld次)\n当前:%@",
+                tag, (long)self.loopLeft, self.lastRuleTag ?: @"等待识别"];
+    }
+    if (self.explainPhase > 0) {
+        return [NSString stringWithFormat:@"%@商品讲解(每%.0f秒一次)\n%@",
+                tag, [self explainGap], self.explainStatus ?: @"准备中"];
+    }
     if (self.chain.count > 0) {
-        // 正在执行关播 / 重开链
-        NSString *act = self.nextIsClose ? @"正在下播" : @"正在重开";
         NSString *step = self.stepIndex < self.chain.count ? self.chain[self.stepIndex][@"name"] : @"";
-        NSString *line1 = [NSString stringWithFormat:@"%@… (%ld/%lu)", act,
-            (long)self.stepIndex + 1, (unsigned long)self.chain.count];
-        return [NSString stringWithFormat:@"%@\n%@", line1, step];
+        return [NSString stringWithFormat:@"%@正在下播… (%ld/%lu)\n%@",
+            tag, (long)self.stepIndex + 1, (unsigned long)self.chain.count, step];
     }
-    NSTimeInterval closeRemain = [[self.cycleStart dateByAddingTimeInterval:[self closeMin] * 60.0] timeIntervalSinceDate:now];
-    NSTimeInterval reopenRemain = [[self.cycleStart dateByAddingTimeInterval:[self reopenMin] * 60.0] timeIntervalSinceDate:now];
     if (self.nextIsClose) {
-        // 还没下播：下播倒计时 + 重开倒计时（都从 T0 算）
-        NSString *line1 = closeRemain > 0
-            ? [NSString stringWithFormat:@"下播倒计时 %@", [self formatRemain:closeRemain]]
-            : @"准备下播…";
-        NSString *line2 = [NSString stringWithFormat:@"重开倒计时 %@", [self formatRemain:reopenRemain]];
-        return [NSString stringWithFormat:@"%@\n%@", line1, line2];
+        NSTimeInterval remain = self.nextFireDate ? [self.nextFireDate timeIntervalSinceDate:now] : 0;
+        if (remain > 0) {
+            return [NSString stringWithFormat:@"%@直播中 · 下播倒计时%@\n%@",
+                tag,
+                self.loopLeft > 0 ? [NSString stringWithFormat:@"(剩%ld次)", (long)self.loopLeft] : @"",
+                [self formatRemain:remain]];
+        }
+        return [NSString stringWithFormat:@"%@准备下播…", tag];
     }
-    // 已确认关播流程完成，等待重开
-    NSString *line2 = reopenRemain > 0
-        ? [NSString stringWithFormat:@"重开倒计时 %@", [self formatRemain:reopenRemain]]
-        : @"即将重开";
-    return [NSString stringWithFormat:@"已下播，等待重开\n%@", line2];
+    // 下播完成、等待（测试版 30 秒 / 正式版 1~5 分）重开
+    if (self.loopLeft > 0 && self.nextFireDate) {
+        NSTimeInterval remain = [self.nextFireDate timeIntervalSinceDate:now];
+        if (remain > 0) {
+            return [NSString stringWithFormat:@"%@循环开播倒计时(剩%ld次)\n%@",
+                tag, (long)self.loopLeft, [self formatRemain:remain]];
+        }
+        return @"即将循环开播…";
+    }
+    return @"已停止\n点「▶ 一键开播」再次开始";
 }
 
 - (void)refreshPanelInfo {
@@ -451,14 +592,13 @@ static void SNWriteLog(NSString *line) {
     if (self.fused) {
         self.statusLabel.textColor = [UIColor colorWithRed:0.85 green:0.20 blue:0.20 alpha:1];
         self.statusLabel.backgroundColor = [UIColor colorWithRed:1 green:0.94 blue:0.94 alpha:1];
-        self.saveBtn.hidden = YES;
-        self.reenableBtn.hidden = NO;
     } else {
         self.statusLabel.textColor = [UIColor colorWithRed:0.12 green:0.52 blue:0.28 alpha:1];
         self.statusLabel.backgroundColor = [UIColor colorWithRed:0.96 green:0.98 blue:0.96 alpha:1];
-        self.saveBtn.hidden = NO;
-        self.reenableBtn.hidden = YES;
     }
+    // 「一键开播」始终可用：未开始时启动开播，熔断时点它即重新启用
+    self.saveBtn.hidden = NO;
+    self.reenableBtn.hidden = YES;
     if (self.chain.count && self.stepIndex < self.chain.count) {
         self.stepLabel.text = [NSString stringWithFormat:@"执行中：%@(%ld/%lu)",
             self.chain[self.stepIndex][@"name"], (long)self.stepIndex + 1,
@@ -491,8 +631,14 @@ static void SNWriteLog(NSString *line) {
     self.panel.hidden = !willOpen;
     self.iconBtn.hidden = willOpen;
     if (willOpen) {
-        self.closeField.text = [NSString stringWithFormat:@"%g", [self closeMin]];
-        self.reopenField.text = [NSString stringWithFormat:@"%g", [self reopenMin]];
+        NSUserDefaults *d = NSUserDefaults.standardUserDefaults;
+        double hour = [d doubleForKey:kSNCloseHourKey];
+        self.closeHourField.text = hour > 0 ? [NSString stringWithFormat:@"%g", hour] : @"3";
+        double cm = [d doubleForKey:kSNCloseMinKey];
+        self.closeField.text = cm > 0 ? [NSString stringWithFormat:@"%g", cm] : @"";
+        double rw = [d doubleForKey:kSNReopenMinKey];
+        self.reopenField.text = rw > 0 ? [NSString stringWithFormat:@"%g", rw] : @"";
+        self.loopField.text = [NSString stringWithFormat:@"%ld", (long)self.loopLeft];
         [self refreshPanelInfo];
     } else {
         [self dismissKeyboard];
@@ -533,40 +679,58 @@ static void SNWriteLog(NSString *line) {
     });
 }
 
-- (void)saveSettings {
-    double c = [self.closeField.text doubleValue];
-    double r = [self.reopenField.text doubleValue];
-    if (c <= 0 || r <= c) {
-        self.statusLabel.text = @"无效：重开须大于下播，且都大于 0";
-        self.statusLabel.textColor = [UIColor colorWithRed:0.85 green:0.20 blue:0.20 alpha:1];
-        SNWriteLog(@"时间无效：需满足 重开 > 下播 > 0（分钟）");
-        return;
-    }
-    [NSUserDefaults.standardUserDefaults setDouble:c forKey:kSNCloseKey];
-    [NSUserDefaults.standardUserDefaults setDouble:r forKey:kSNReopenKey];
-    [NSUserDefaults.standardUserDefaults synchronize];
-    self.chain = nil;
+// 点「▶ 一键开播」：保存设置（下播小时/分、重开等待、循环次数），清除熔断，启动自适应开播
+// 引擎按屏幕文字自动加商品 → 检查商品序号 → 点完成 → 点开启直播；开播成功后锁定时长并倒计时下播
+- (void)startOneClickOpen {
+    double hour = [self.closeHourField.text doubleValue];
+    double cmin = [self.closeField.text doubleValue];   // 0 = 随机 40~50
+    double rmin = [self.reopenField.text doubleValue];  // 0 = 随机 1~5
+    NSInteger loops = self.loopField.text.length ? [self.loopField.text integerValue] : kSNDefaultLoopCount;
+    if (loops <= 0) loops = kSNDefaultLoopCount;
+    if (hour < 0) hour = kSNDefaultCloseHour;
+    if (hour == 0 && cmin <= 0) hour = kSNDefaultCloseHour;  // 全空也按默认 3 小时
+
+    NSUserDefaults *d = NSUserDefaults.standardUserDefaults;
+    [d setDouble:hour forKey:kSNCloseHourKey];
+    [d setDouble:cmin forKey:kSNCloseMinKey];
+    [d setDouble:rmin forKey:kSNReopenMinKey];
+    [d setBool:NO forKey:kSNFusedKey];
+    [d synchronize];
+
+    self.fused = NO;
     self.fuseAfterClose = NO;
-    self.cycleStart = [NSDate date];
-    self.nextFireDate = [self.cycleStart dateByAddingTimeInterval:c * 60.0];
+    self.chain = nil;
+    self.adaptiveMode = NO;
+    self.adaptiveFlags = [NSMutableSet set];
+    self.ruleLastRun = [NSMutableDictionary dictionary];
+    self.loopLeft = loops;
+    [d setInteger:loops forKey:kSNLoopLeftKey];
+    [d synchronize];
+    self.nextCloseMin = 0;   // 开播成功时再锁定真实下播分钟（含随机）
+    self.nextReopenMin = 0;
+    self.nextFireDate = nil;
     self.nextIsClose = YES;
+    self.cycleStart = [NSDate date];
+    self.lastViolationScan = [NSDate date];
+    [self resetExplainState];
     [self dismissKeyboard];
+    if (kSNTestMode) {
+        // 测试版：点「一键开播」后延迟 10 秒再进入开播（防连续操作卡）
+        self.pendingOpenDate = [[NSDate date] dateByAddingTimeInterval:kSNOpenDelay];
+        SNWriteLog([NSString stringWithFormat:@"【测试版一键开播】%.0f 秒后进入开播；%.0f 分钟下播；下播后 %.0f 秒循环重开；讲解每 %.0f 秒一次",
+                    kSNOpenDelay, kSNTestCloseMin, kSNTestReopenSec, kSNTestExplainGap]);
+    } else {
+        self.pendingOpenDate = nil;
+        [self startAdaptiveReopen];
+        SNWriteLog([NSString stringWithFormat:@"【一键开播】下播 %.0f 小时+%.0f 分钟(0=随机40-50)、重开等待 %.0f 分(0=随机1-5)、循环 %ld 次",
+                    hour, cmin, rmin, (long)loops]);
+    }
     [self refreshPanelInfo];
-    SNWriteLog([NSString stringWithFormat:@"用户设定：%.0f 分钟后下播 / %.0f 分钟后重开，从现在计时", c, r]);
 }
 
 - (void)reenableAutomation {
-    self.fused = NO;
-    [NSUserDefaults.standardUserDefaults setBool:NO forKey:kSNFusedKey];
-    [NSUserDefaults.standardUserDefaults synchronize];
-    self.fuseAfterClose = NO;
-    self.chain = nil;
-    self.cycleStart = [NSDate date];
-    self.nextFireDate = [self.cycleStart dateByAddingTimeInterval:[self closeMin] * 60.0];
-    self.nextIsClose = YES;
-    self.lastViolationScan = [NSDate date];
-    [self refreshPanelInfo];
-    SNWriteLog(@"用户重新启用自动化，重新从现在计时");
+    // 熔断后重新启用 = 按当前面板设置重新走「一键开播」
+    [self startOneClickOpen];
 }
 
 #pragma mark - 阶段链定义
@@ -593,40 +757,368 @@ static void SNWriteLog(NSString *line) {
     ];
 }
 
-- (NSArray<NSDictionary *> *)openChain {
-    // 重开：LIVE → 添加产品入口(ร้านค้า/ธุรกิจ / 购物 / Business) → ... → เริ่ม LIVE / 开始直播
-    NSArray *liveTab = @[@"LIVE"];
-    NSArray *shopBtn = SNWords(@[@"ร้านค้า"], @[@"购物", @"商店"], @[@"Shopping"]);
-    NSArray *bizBtn = SNWords(@[@"ธุรกิจ"], @[@"商家", @"商业"], @[@"Business"]);
-    NSArray *addProduct = SNWords(@[@"เพิ่มสินค้า"], @[@"添加商品", @"添加产品", @"选品"], @[@"Add product", @"Add items"]);
-    NSArray *selectForLive = SNWords(@[@"เลือกสินค้าสำหรับ LIVE"], @[@"选择商品", @"为直播选品"], @[@"Select products"]);
-    NSArray *productSet = SNWords(@[@"ชุดสินค้าสำหรับ LIVE"], @[@"商品集", @"商品组"], @[@"Product set"]);
-    NSArray *productSetRow = SNWords(@[@"ชุดสินค้า LIVE", @"เพิ่มทั้งหมด"], @[@"商品集", @"全部添加"], @[@"Add all"]);
-    NSArray *addAll = SNWords(@[@"เพิ่มทั้งหมด"], @[@"添加全部", @"全部添加", @"添加所有"], @[@"Add all"]);
-    NSArray *startLive = SNWords(@[@"เริ่ม LIVE"], @[@"开始直播", @"开启直播", @"开播"], @[@"Go LIVE", @"Start LIVE"]);
+// 自适应规则表：不记步数，每轮看当前屏幕文字判断在哪个页面，命中即执行对应动作。
+// 优先级从高到低：条件弹窗 → 各页面动作 → 兜底关 X/<。
+// 字段：
+//   when          命中任一（all=YES 则全部命中）才认为在本页
+//   tapKeyword    OCR 命中文字框点击（可数组，优先最短）；可配 tapX/minY/maxY
+//   closeSymbol   优先找屏幕上的 X 或 < 符号点击
+//   tapPoint      固定坐标兜底（上面都没命中时用）
+//   tag           防重复冷却标识；requireFlag/forbidFlag 状态条件；flagSet/flagClear 执行后改状态
+//   finish        YES=这是最后一步「开启直播」，点完重开流程完成
+- (NSArray<NSDictionary *> *)adaptiveRules {
+    NSValue *pCloseX   = [NSValue valueWithCGPoint:kSNPointCloseX];
+    NSValue *pPlus     = [NSValue valueWithCGPoint:kSNPointPlus];
+    NSValue *pBack     = [NSValue valueWithCGPoint:kSNPointBack];
+    NSValue *pDot      = [NSValue valueWithCGPoint:kSNPointDot];
     return @[
-        @{ @"name": @"点底部LIVE", @"wait": liveTab, @"tapKeyword": liveTab,
-           @"minY": @0.85 },
-        @{ @"name": @"添加产品入口",
-           @"choices": @[
-               @{ @"keyword": shopBtn, @"tapKeyword": shopBtn, @"goto": @3 },
-               @{ @"keyword": bizBtn, @"tapKeyword": bizBtn, @"goto": @2 }
-           ] },
-        @{ @"name": @"点TikTok Shop", @"wait": @[@"TikTok Shop"], @"tapKeyword": @[@"TikTok Shop"] },
-        @{ @"name": @"点添加商品", @"wait": selectForLive,
-           @"tapKeyword": addProduct, @"minY": @0.80 },
-        @{ @"name": @"选商品集行", @"wait": productSet,
-           @"tapKeyword": productSet, @"tapX": @0.10 },
-        @{ @"name": @"商品集选红点", @"wait": productSetRow,
-           @"tapPoint": [NSValue valueWithCGPoint:kSNPointDot] },
-        @{ @"name": @"点添加全部", @"wait": addAll,
-           @"tapKeyword": addAll, @"minY": @0.80 },
-        @{ @"name": @"返回第1次", @"tapPoint": [NSValue valueWithCGPoint:kSNPointBack] },
-        @{ @"name": @"返回第2次", @"tapPoint": [NSValue valueWithCGPoint:kSNPointBack] },
-        @{ @"name": @"点白框外空白", @"tapPoint": [NSValue valueWithCGPoint:kSNPointOutside] },
-        @{ @"name": @"点开始直播", @"wait": startLive,
-           @"tapKeyword": startLive, @"minY": @0.70 }
+        // 1) 条件弹窗（不固定，出现就点 X，没出现就自动跳过）
+        @{ @"name": @"关优惠券弹窗", @"tag": @"coupon_x", @"cooldown": @6,
+           @"when": @[@"创建直播送好礼优惠券", @"送好礼优惠券", @"优惠券作为送好礼"],
+           @"closeSymbol": @YES, @"tapPoint": [NSValue valueWithCGPoint:CGPointMake(0.69, 0.46)] },
+        @{ @"name": @"关直播竞拍弹窗", @"tag": @"auction_x", @"cooldown": @6,
+           @"when": @[@"直播竞拍", @"试试直播拍卖", @"更高成交价"],
+           @"closeSymbol": @YES, @"tapPoint": [NSValue valueWithCGPoint:CGPointMake(0.78, 0.18)] },
+
+        // 2) 总结页「太棒了」→ 点左上 X
+        @{ @"name": @"关总结页太棒了", @"tag": @"summary_x", @"cooldown": @6,
+           @"when": @[@"太棒了"],
+           @"closeSymbol": @YES, @"tapPoint": pCloseX },
+
+        // 3) 主页 → 点中间 +
+        @{ @"name": @"主页点+", @"tag": @"home_plus", @"cooldown": @6,
+           @"when": @[@"首页", @"推荐"], @"all": @YES,
+           @"tapPoint": pPlus },
+
+        // 4) 拍摄页「相机 创作 直播」→ 点底部「直播」标签
+        @{ @"name": @"拍摄页点直播", @"tag": @"shoot_live", @"cooldown": @6,
+           @"when": @[@"相机", @"创作", @"直播"], @"all": @YES,
+           @"tapKeyword": @[@"直播"], @"minY": @0.80,
+           @"tapPoint": [NSValue valueWithCGPoint:CGPointMake(0.66, 0.90)] },
+
+        // 5) 企业抽屉 → 点 TikTok Shop（排在「点企业」前，避免混淆）
+        @{ @"name": @"点TikTok Shop", @"tag": @"tiktok_shop", @"cooldown": @6,
+           @"when": @[@"TikTok Shop", @"添加游戏"],
+           @"tapKeyword": @[@"TikTok Shop"] },
+
+        // 6) 开播准备页 → 点「企业」（若企业不显示而是商品，则不触发，直接进商品流程）
+        @{ @"name": @"点企业", @"tag": @"enterprise", @"cooldown": @6,
+           @"when": @[@"企业", @"开启直播", @"开播"], @"all": @YES,
+           @"forbidFlag": @"goodsAdded",
+           @"tapKeyword": @[@"企业"] },
+
+        // 7) 「选择直播商品 / 一口价」页：商品卡没序号 1 2 3 4 = 没添加成功 → 点「添加商品」(含重新添加)
+        @{ @"name": @"无商品→点添加商品", @"tag": @"choose_add", @"cooldown": @6,
+           @"when": @[@"选择直播商品", @"通过一口价发品"],
+           @"forbidSerial": @YES,
+           @"tapKeyword": @[@"添加商品"], @"minY": @0.70,
+           @"flagClear": @"goodsAdded" },
+
+        // 8) 「添加商品」页 → 点顶部「直播商品集」
+        @{ @"name": @"点直播商品集", @"tag": @"goods_set", @"cooldown": @6,
+           @"when": @[@"直播商品集"],
+           @"tapKeyword": @[@"直播商品集"], @"minY": @0.20, @"maxY": @0.50 },
+
+        // 9) 「直播商品组合」页 → 先点左边圆圈选中商品集
+        @{ @"name": @"选商品集圆圈", @"tag": @"pick_dot", @"cooldown": @6,
+           @"when": @[@"直播商品组合", @"全部添加"],
+           @"forbidFlag": @"pickedSet",
+           @"tapKeyword": @[@"2033", @"齐全", @"件商品"], @"tapX": @(-0.35),
+           @"minY": @0.18, @"maxY": @0.55,
+           @"tapPoint": pDot,
+           @"flagSet": @"pickedSet" },
+
+        // 10) 已选中商品集 → 点底部「全部添加」
+        @{ @"name": @"点全部添加", @"tag": @"add_all", @"cooldown": @6,
+           @"when": @[@"全部添加"],
+           @"requireFlag": @"pickedSet",
+           @"tapKeyword": @[@"全部添加"], @"minY": @0.80,
+           @"flagClear": @"pickedSet" },
+
+        // 11) 「结果 / 多少件商品已加入直播」页 → 点左上 <
+        @{ @"name": @"结果页点返回", @"tag": @"result_back", @"cooldown": @6,
+           @"when": @[@"已加入直播", @"件商品已加入"],
+           @"closeSymbol": @YES, @"tapPoint": pBack },
+
+        // 12) 商品半屏「完成」：只有检测到商品序号（添加成功）才点，标记商品已加好
+        @{ @"name": @"确认有商品→点完成", @"tag": @"goods_done", @"cooldown": @6,
+           @"when": @[@"完成", @"选择直播商品", @"一口价"],
+           @"requireSerial": @YES,
+           @"tapKeyword": @[@"完成"], @"minY": @0.80,
+           @"flagSet": @"goodsAdded" },
+
+        // 13) 开播准备页 → 点红色「开播 / 开启直播」（商品加好后才点，避免提前开播）
+        @{ @"name": @"点开播", @"tag": @"start_live", @"cooldown": @8,
+           @"when": @[@"开启直播", @"开始直播", @"开播"],
+           @"requireFlag": @"goodsAdded",
+           @"tapKeyword": @[@"开启直播", @"开始直播", @"开播"], @"minY": @0.70,
+           @"finish": @YES },
+
+        // 14) 兜底：页面名字对不上时，找孤立的 X 或 < 点掉（冷却更长，避免乱点）
+        @{ @"name": @"兜底关X或返回", @"tag": @"fallback_close", @"cooldown": @8,
+           @"when": @[], @"closeSymbol": @YES },
     ];
+}
+
+// 自适应执行：每轮 OCR 只命中并执行一条优先级最高的规则
+- (void)runAdaptiveWithItems:(NSArray<NSDictionary *> *)items
+                        text:(NSString *)joined
+                        size:(CGSize)size {
+    NSDate *now = [NSDate date];
+    BOOL hasSerial = [self hasProductSerial:items];   // 商品卡有没有序号 1 2 3 4（是否添加成功）
+    for (NSDictionary *r in [self adaptiveRules]) {
+        NSArray *when = r[@"when"];
+        if (when.count) {
+            BOOL ok = [r[@"all"] boolValue]
+                ? [self text:joined containsAll:when]
+                : [self text:joined containsAny:when];
+            if (!ok) continue;
+        }
+        if (r[@"requireFlag"] && ![self.adaptiveFlags containsObject:r[@"requireFlag"]]) continue;
+        if (r[@"forbidFlag"]  && [self.adaptiveFlags containsObject:r[@"forbidFlag"]])  continue;
+        if ([r[@"requireSerial"] boolValue] && !hasSerial) continue;   // 必须有商品序号才点
+        if ([r[@"forbidSerial"]  boolValue] &&  hasSerial) continue;   // 没商品序号才触发
+        NSString *tag = r[@"tag"];
+        NSDate *last = self.ruleLastRun[tag];
+        double cd = r[@"cooldown"] ? [r[@"cooldown"] doubleValue] : 6.0;
+        if (last && [now timeIntervalSinceDate:last] < cd) continue;
+        if (![self canTap]) return;
+
+        CGPoint p = CGPointZero;
+        BOOL hit = NO;
+        if ([r[@"closeSymbol"] boolValue]) {
+            hit = [self hitCloseSymbol:items size:size point:&p];
+        }
+        if (!hit && r[@"tapKeyword"]) {
+            CGFloat tapX = r[@"tapX"] ? [r[@"tapX"] floatValue] : 0.5;
+            CGFloat minY = r[@"minY"] ? [r[@"minY"] floatValue] : 0;
+            CGFloat maxY = r[@"maxY"] ? [r[@"maxY"] floatValue] : 1.0;
+            hit = [self items:items hitKeyword:r[@"tapKeyword"] size:size
+                         tapX:tapX minY:minY maxY:maxY point:&p];
+        }
+        if (!hit && r[@"tapPoint"]) {
+            CGPoint norm = [r[@"tapPoint"] CGPointValue];
+            p = CGPointMake(norm.x * size.width, norm.y * size.height);
+            hit = YES;
+        }
+        if (!hit) continue;   // 本规则动作未命中，尝试下一条规则
+
+        [self tapAtPoint:p];
+        [self markTap];
+        self.ruleLastRun[tag] = now;
+        self.lastRuleTag = r[@"name"];
+        if (r[@"flagSet"])   [self.adaptiveFlags addObject:r[@"flagSet"]];
+        if (r[@"flagClear"]) [self.adaptiveFlags removeObject:r[@"flagClear"]];
+        SNWriteLog([NSString stringWithFormat:@"自适应「%@」→ (%.0f,%.0f)", r[@"name"], p.x, p.y]);
+        [self updateOverlayWithText:nil];
+        if ([r[@"finish"] boolValue]) [self chainDone];
+        return;   // 一轮只做一个动作，等页面切换后再判断
+    }
+}
+
+- (void)startAdaptiveReopen {
+    self.adaptiveMode = YES;
+    self.chain = @[@{ @"adaptive": @YES }];   // 占位：让 chainActive=YES 触发全屏 OCR
+    self.adaptiveFlags = [NSMutableSet set];
+    self.ruleLastRun = [NSMutableDictionary dictionary];
+    self.lastRuleTag = @"等待识别页面";
+    self.stepEnterTime = [NSDate date];
+    SNWriteLog(@"一键开播：启动自适应开播（按屏幕文字自动加产品并开播）");
+}
+
+#pragma mark - 商品讲解（开播后马上一次，之后每小时一次；首次点「讲解」，重复先点「取消讲解」再点「讲解」）
+
+// 讲解重复间隔（正式版 1 小时，测试版 20 秒便于一次直播内测到两种动作）
+- (NSTimeInterval)explainGap {
+    return kSNTestMode ? kSNTestExplainGap : kSNExplainGap;
+}
+
+// 是否存在独立的商品序号「1」（商品卡左上角黑色方块里的单个 "1"）
+- (BOOL)hasSerialOne:(NSArray<NSDictionary *> *)items {
+    for (NSDictionary *item in items) {
+        NSString *t = [item[@"text"] stringByTrimmingCharactersInSet:
+                       [NSCharacterSet whitespaceAndNewlineCharacterSet]];
+        if ([t isEqualToString:@"1"]) return YES;
+    }
+    return NO;
+}
+
+// 序号「1」的屏幕 y（从上往下像素），找不到返回 -1
+- (CGFloat)serialOneY:(NSArray<NSDictionary *> *)items size:(CGSize)size {
+    for (NSDictionary *item in items) {
+        NSString *t = [item[@"text"] stringByTrimmingCharactersInSet:
+                       [NSCharacterSet whitespaceAndNewlineCharacterSet]];
+        if (![t isEqualToString:@"1"]) continue;
+        CGRect norm = [item[@"box"] CGRectValue];
+        return (1.0f - norm.origin.y - norm.size.height * 0.5) * size.height;
+    }
+    return -1;
+}
+
+// 讲解是否已成功打开：按钮由「讲解」变成「取消讲解 / 停止讲解」或商品图出现「讲解中」
+- (BOOL)explainSucceeded:(NSString *)joined {
+    return [joined containsString:@"取消讲解"] || [joined containsString:@"讲解中"] ||
+           [joined containsString:@"停止讲解"];
+}
+
+// 找与序号 1 同一行、符合 wantCancel 的讲解按钮
+// wantCancel=YES 找「取消讲解/停止讲解」；NO 找纯「讲解」（排除取消/中）
+- (NSDictionary *)explainButtonInItems:(NSArray<NSDictionary *> *)items
+                           wantCancel:(BOOL)wantCancel
+                             serialOne:(CGFloat)oneY
+                                  size:(CGSize)size {
+    NSDictionary *best = nil;
+    CGFloat bestDy = CGFLOAT_MAX;
+    for (NSDictionary *item in items) {
+        NSString *t = item[@"text"];
+        if (![t containsString:@"讲解"]) continue;
+        BOOL isCancel = [t containsString:@"取消"] || [t containsString:@"停止"];
+        BOOL isStatus = [t containsString:@"讲解中"];
+        if (wantCancel) {
+            if (!isCancel) continue;
+        } else {
+            if (isCancel || isStatus || t.length > 6) continue;
+        }
+        CGRect norm = [item[@"box"] CGRectValue];
+        CGFloat cy = (1.0f - norm.origin.y - norm.size.height * 0.5) * size.height;
+        CGFloat dy = fabs(cy - oneY);
+        if (dy < bestDy) { bestDy = dy; best = item; }
+    }
+    // 序号 1 与按钮须在同一商品卡附近（实测纵向差约 0.10，放宽到 0.16 容错）
+    if (best && oneY >= 0 && bestDy > size.height * 0.16) return nil;
+    return best;
+}
+
+- (void)resetExplainState {
+    self.explainPhase = 0;
+    self.explainEnterTime = nil;
+    self.nextExplainDate = nil;
+    self.explainStatus = nil;
+    self.explainFirstDone = NO;
+}
+
+// 讲解状态机：每轮 OCR 推进一步，全程靠认字，必须认准序号 1
+//  首次(explainFirstDone=NO)：  1点购物袋 → 3点「讲解」→ 4点空白收起
+//  重复(explainFirstDone=YES)： 1点购物袋 → 2点「取消讲解」→ 3点「讲解」→ 4点空白收起
+- (void)runExplainWithItems:(NSArray<NSDictionary *> *)items
+                       text:(NSString *)joined
+                       size:(CGSize)size {
+    NSDate *now = [NSDate date];
+    // 超时保护：任一步骤超过 25 秒无进展，放弃本轮，过 explainGap 后再试，避免卡死
+    if (self.explainEnterTime && [now timeIntervalSinceDate:self.explainEnterTime] > 25.0) {
+        SNWriteLog(@"商品讲解：步骤超时，本轮放弃，稍后再试");
+        self.explainPhase = 0;
+        self.explainEnterTime = nil;
+        self.nextExplainDate = [now dateByAddingTimeInterval:[self explainGap]];
+        self.explainStatus = @"讲解超时，稍后再试";
+        [self refreshPanelInfo];
+        return;
+    }
+    if (![self canTap]) return;
+
+    BOOL isRepeat = self.explainFirstDone;   // 首次讲解后，后续都是「重复讲解」
+
+    if (self.explainPhase == 1) {
+        // 商品面板若已打开（认出「一口价 / 讲解 / 取消讲解 / 直播拍卖」），直接进下一步
+        BOOL panelOpen = [self text:joined containsAny:@[@"一口价", @"讲解", @"直播拍卖"]];
+        if (!panelOpen) {
+            CGPoint p = CGPointMake(kSNPointBag.x * size.width, kSNPointBag.y * size.height);
+            [self tapAtPoint:p];
+            [self markTap];
+            SNWriteLog([NSString stringWithFormat:@"商品讲解→点底部购物袋(%.0f,%.0f)", p.x, p.y]);
+        }
+        // 重复讲解先走「取消讲解」(phase2)，首次直接去点「讲解」(phase3)
+        self.explainPhase = isRepeat ? 2 : 3;
+        self.explainEnterTime = now;
+        self.explainStatus = isRepeat ? @"已点购物袋，找序号1的取消讲解" : @"已点购物袋，找序号1的讲解";
+        [self refreshPanelInfo];
+        return;
+    }
+
+    if (self.explainPhase == 2) {
+        // 重复讲解：认准商品序号「1」，点它右边的「取消讲解 / 停止讲解」
+        if (![self hasSerialOne:items]) {
+            self.explainStatus = @"等待认出商品序号1…";
+            [self refreshPanelInfo];
+            return;
+        }
+        CGFloat oneY = [self serialOneY:items size:size];
+        NSDictionary *cancelBtn = [self explainButtonInItems:items wantCancel:YES serialOne:oneY size:size];
+        if (!cancelBtn) {
+            // 若序号1右边已经是「讲解」（说明已处于取消状态），直接去点讲解
+            NSDictionary *startBtn = [self explainButtonInItems:items wantCancel:NO serialOne:oneY size:size];
+            if (startBtn) {
+                self.explainPhase = 3;
+                self.explainEnterTime = now;
+                self.explainStatus = @"序号1已是未讲解，直接点讲解";
+                [self refreshPanelInfo];
+            } else {
+                self.explainStatus = @"认出序号1，待找「取消讲解」";
+                [self refreshPanelInfo];
+            }
+            return;
+        }
+        CGRect norm = [cancelBtn[@"box"] CGRectValue];
+        CGPoint p = CGPointMake((norm.origin.x + norm.size.width * 0.5) * size.width,
+                                (1.0f - norm.origin.y - norm.size.height * 0.5) * size.height);
+        [self tapAtPoint:p];
+        [self markTap];
+        SNWriteLog([NSString stringWithFormat:@"商品讲解(重复)→认准序号1，点「取消讲解」(%.0f,%.0f)", p.x, p.y]);
+        self.explainPhase = 3;
+        self.explainEnterTime = now;
+        self.explainStatus = @"已点取消讲解，接着点讲解";
+        [self refreshPanelInfo];
+        return;
+    }
+
+    if (self.explainPhase == 3) {
+        // 认准商品序号「1」，点它右边纯「讲解」按钮（排除「取消讲解/讲解中」）
+        if (![self hasSerialOne:items]) {
+            self.explainStatus = @"等待认出商品序号1…";
+            [self refreshPanelInfo];
+            return;
+        }
+        CGFloat oneY = [self serialOneY:items size:size];
+        NSDictionary *startBtn = [self explainButtonInItems:items wantCancel:NO serialOne:oneY size:size];
+        if (!startBtn) {
+            self.explainStatus = @"认出序号1，待找「讲解」按钮";
+            [self refreshPanelInfo];
+            return;
+        }
+        CGRect norm = [startBtn[@"box"] CGRectValue];
+        CGPoint p = CGPointMake((norm.origin.x + norm.size.width * 0.5) * size.width,
+                                (1.0f - norm.origin.y - norm.size.height * 0.5) * size.height);
+        [self tapAtPoint:p];
+        [self markTap];
+        SNWriteLog([NSString stringWithFormat:@"商品讲解%@→认准序号1，点「讲解」(%.0f,%.0f)",
+                    isRepeat ? @"(重复)" : @"(首次)", p.x, p.y]);
+        self.explainPhase = 4;
+        self.explainEnterTime = now;
+        self.explainStatus = @"已点讲解，确认成功后收起";
+        [self refreshPanelInfo];
+        return;
+    }
+
+    if (self.explainPhase == 4) {
+        // 确认讲解成功（按钮变「取消讲解」或出现「讲解中」），再点空白处收起弹窗
+        if (![self explainSucceeded:joined]) {
+            self.explainStatus = @"等待讲解成功标志…";
+            [self refreshPanelInfo];
+            return;
+        }
+        CGPoint p = CGPointMake(kSNPointOutside.x * size.width, kSNPointOutside.y * size.height);
+        [self tapAtPoint:p];
+        [self markTap];
+        self.explainFirstDone = YES;   // 本次讲解成功后，后续都按「重复讲解」处理
+        NSTimeInterval gap = [self explainGap];
+        SNWriteLog([NSString stringWithFormat:@"商品讲解→成功，点空白处收起(%.0f,%.0f)，%.0f 秒后再执行",
+                    p.x, p.y, gap]);
+        self.explainPhase = 0;
+        self.explainEnterTime = nil;
+        self.nextExplainDate = [now dateByAddingTimeInterval:gap];
+        self.explainStatus = [NSString stringWithFormat:@"讲解完成，%.0f秒后再执行", gap];
+        [self refreshPanelInfo];
+    }
 }
 
 #pragma mark - 截屏 + OCR
@@ -704,12 +1196,31 @@ static void SNWriteLog(NSString *line) {
     return NO;
 }
 
-// 找命中某个关键词（或任意候选词数组）的框，返回点击点（tapX: 0=左边缘, 0.5=中心, 1=右边缘）
+- (BOOL)text:(NSString *)joined containsAll:(NSArray<NSString *> *)words {
+    for (NSString *w in words) {
+        if (![joined containsString:w]) return NO;
+    }
+    return YES;
+}
+
+// 找命中某个关键词（或任意候选词数组）的框，返回点击点
+// tapX: 0=左边缘, 0.5=中心, 1=右边缘，可负（相对左边缘再往左，用于点行首圆圈）
+// minY/maxY: 归一化纵向范围约束（可选，0 表示不限）
 - (BOOL)items:(NSArray<NSDictionary *> *)items
    hitKeyword:(id)keyword
          size:(CGSize)size
          tapX:(CGFloat)tapX
        minY:(CGFloat)minY
+       point:(CGPoint *)outPoint {
+    return [self items:items hitKeyword:keyword size:size tapX:tapX minY:minY maxY:1.0 point:outPoint];
+}
+
+- (BOOL)items:(NSArray<NSDictionary *> *)items
+   hitKeyword:(id)keyword
+         size:(CGSize)size
+         tapX:(CGFloat)tapX
+       minY:(CGFloat)minY
+       maxY:(CGFloat)maxY
        point:(CGPoint *)outPoint {
     NSArray<NSString *> *kws = [keyword isKindOfClass:[NSArray class]]
         ? keyword : @[keyword];
@@ -727,6 +1238,7 @@ static void SNWriteLog(NSString *line) {
         CGRect norm = [item[@"box"] CGRectValue];
         CGFloat cy = (1.0f - norm.origin.y - norm.size.height * 0.5) * size.height;
         if (minY > 0 && cy / size.height < minY) continue;
+        if (maxY < 1.0 && cy / size.height > maxY) continue;
         if (t.length < bestLen) { bestLen = t.length; best = item; }
     }
     if (!best) return NO;
@@ -737,6 +1249,49 @@ static void SNWriteLog(NSString *line) {
     CGFloat h = norm.size.height * size.height;
     *outPoint = CGPointMake(x + w * tapX, y + h * 0.5);
     return YES;
+}
+
+// 找屏幕上孤立的「X / ✕ / × / < / ＜」关闭符号框（弹窗右上角 X、返回 <）
+- (BOOL)hitCloseSymbol:(NSArray<NSDictionary *> *)items
+                  size:(CGSize)size
+                 point:(CGPoint *)outPoint {
+    NSDictionary *best = nil;
+    CGFloat bestScore = -1;
+    for (NSDictionary *item in items) {
+        NSString *t = [item[@"text"] stringByTrimmingCharactersInSet:
+                       [NSCharacterSet whitespaceAndNewlineCharacterSet]];
+        if (t.length > 2) continue;
+        BOOL isClose = [t isEqualToString:@"X"] || [t isEqualToString:@"x"] ||
+                       [t isEqualToString:@"✕"] || [t isEqualToString:@"×"] ||
+                       [t isEqualToString:@"✖"] || [t isEqualToString:@"╳"];
+        BOOL isBack  = [t isEqualToString:@"<"] || [t isEqualToString:@"＜"] ||
+                       [t isEqualToString:@"‹"] || [t isEqualToString:@"〈"];
+        if (!isClose && !isBack) continue;
+        CGRect norm = [item[@"box"] CGRectValue];
+        // 右上角 X：x 越大、y 越小越优先；左上角 <：x 越小、y 越小越优先
+        CGFloat cy = 1.0f - norm.origin.y - norm.size.height * 0.5;
+        CGFloat cx = norm.origin.x + norm.size.width * 0.5;
+        CGFloat score = isClose ? (cx - cy) : ((1.0f - cx) - cy);
+        if (score > bestScore) { bestScore = score; best = item; }
+    }
+    if (!best) return NO;
+    CGRect norm = [best[@"box"] CGRectValue];
+    *outPoint = CGPointMake((norm.origin.x + norm.size.width * 0.5) * size.width,
+                            (1.0f - norm.origin.y - norm.size.height * 0.5) * size.height);
+    return YES;
+}
+
+// 检查识别结果里有没有「商品序号 1 2 3 4」：独立的单个数字 1~9（商品卡左上角序号）。
+// 价格(如 ฿299.00)、百分比、件数等不会是孤立个位数，故可用来判断商品是否真的加进来了。
+- (BOOL)hasProductSerial:(NSArray<NSDictionary *> *)items {
+    for (NSDictionary *item in items) {
+        NSString *t = [item[@"text"] stringByTrimmingCharactersInSet:
+                       [NSCharacterSet whitespaceAndNewlineCharacterSet]];
+        if (t.length != 1) continue;
+        unichar c = [t characterAtIndex:0];
+        if (c >= '1' && c <= '9') return YES;
+    }
+    return NO;
 }
 
 - (BOOL)canTap {
@@ -754,6 +1309,8 @@ static void SNWriteLog(NSString *line) {
     [NSUserDefaults.standardUserDefaults synchronize];
     self.chain = nil;
     self.fuseAfterClose = NO;
+    self.pendingOpenDate = nil;
+    [self resetExplainState];
     SNWriteLog(@"【熔断】已彻底停止自动开播，直到手动重新启用");
 }
 
@@ -765,16 +1322,34 @@ static void SNWriteLog(NSString *line) {
     [self updateOverlayWithText:nil];
     if (self.fused) return;
 
+    // 测试版：点「一键开播」后延迟到点，启动自适应开播
+    if (self.pendingOpenDate && [[NSDate date] timeIntervalSinceDate:self.pendingOpenDate] >= 0) {
+        self.pendingOpenDate = nil;
+        [self startAdaptiveReopen];
+        [self refreshPanelInfo];
+        SNWriteLog(@"测试版：延迟到点，启动自适应开播");
+    }
+
     BOOL chainActive = self.chain.count > 0;   // 正在执行关播/重开/违规下播链
     BOOL dueViolation = !self.lastViolationScan ||
         [[NSDate date] timeIntervalSinceDate:self.lastViolationScan] >= kSNViolationGap;
-    BOOL dueFire = [[NSDate date] timeIntervalSinceDate:self.nextFireDate] >= 0;
+    // 到点：不管是「到下播时间」还是「到循环重开时间」，都要全屏 OCR 执行动作
+    BOOL dueFire = self.nextFireDate && [[NSDate date] timeIntervalSinceDate:self.nextFireDate] >= 0;
+    // 讲解：正在执行讲解子流程，或到了每小时讲解时刻（仅在直播中、非下播链时）
+    BOOL explainActive = self.explainPhase > 0;
+    BOOL dueExplain = !chainActive && !self.adaptiveMode &&
+        self.nextExplainDate && [[NSDate date] timeIntervalSinceDate:self.nextExplainDate] >= 0;
 
-    // 平时：没到违规检测时间、也没到开关播时间 → 完全不 OCR，不占资源
-    if (!chainActive && !dueViolation && !dueFire) return;
+    // 平时：没到违规检测时间、没到开关播时间、也没讲解任务 → 完全不 OCR，不占资源
+    if (!chainActive && !dueViolation && !dueFire && !explainActive && !dueExplain) return;
 
-    // 只有「空闲 + 违规检测到期 + 没到开关播时间」才只扫中间弹窗区；执行链时全屏识别按钮
-    BOOL centerOnly = (!chainActive && !dueFire && dueViolation);
+    // 自适应重开 / 商品讲解时每 2 秒 OCR 一次，避免老 iPhone 连续抓屏卡顿
+    if ((self.adaptiveMode || explainActive) && self.lastScanTime &&
+        [[NSDate date] timeIntervalSinceDate:self.lastScanTime] < 2.0) return;
+    self.lastScanTime = [NSDate date];
+
+    // 只有「空闲 + 违规检测到期 + 没到开关播时间 + 没讲解」才只扫中间弹窗区；执行链时全屏识别按钮
+    BOOL centerOnly = (!chainActive && !dueFire && !explainActive && !dueExplain && dueViolation);
     if (centerOnly) self.lastViolationScan = [NSDate date];
 
     self.scanning = YES;
@@ -790,7 +1365,12 @@ static void SNWriteLog(NSString *line) {
                     dispatch_async(dispatch_get_main_queue(), ^{
                         // 过滤掉浮层自身可能出现的中文词，双保险，防止自识别
                         NSArray *overlayWords = @[@"[SN]", @"点这里", @"自动关播", @"倒计时",
-                                                  @"重新启用", @"执行中", @"已因违规", @"设置自动"];
+                                                  @"重新启用", @"执行中", @"已因违规", @"设置自动",
+                                                  @"【测试版】", @"秒后进入开播", @"商品讲解(每",
+                                                  @"找序号1的讲解", @"找序号1的取消讲解",
+                                                  @"讲解完成，", @"讲解超时，", @"待找「讲解」",
+                                                  @"待找「取消讲解」", @"认出序号1", @"已点取消讲解",
+                                                  @"已点购物袋", @"等待讲解成功标志", @"讲解按钮与序号1"];
                         NSMutableArray *clean = [NSMutableArray array];
                         for (NSDictionary *i in items) {
                             NSString *t = i[@"text"];
@@ -825,67 +1405,133 @@ static void SNWriteLog(NSString *line) {
         self.lastViolationTime = [NSDate date];
         SNWriteLog([@"【检测到违规】" stringByAppendingString:joined]);
 
-        // 点弹窗里的「确定」
+        // 点弹窗里的「确定」；没找到确定就点 X（按用户要求：点 X 或确定）
+        BOOL tappedConfirm = NO;
         for (NSString *cw in SNConfirmWords()) {
             CGPoint p;
             if ([self items:items hitKeyword:cw size:size tapX:0.5 minY:0 point:&p]) {
                 [self tapAtPoint:p];
                 [self markTap];
+                tappedConfirm = YES;
                 break;
             }
         }
-        // 已被取消：已自动下播，直接熔断；否则：立即执行下播再熔断
+        if (!tappedConfirm) {
+            CGPoint p;
+            if ([self hitCloseSymbol:items size:size point:&p]) {
+                [self tapAtPoint:p];
+                [self markTap];
+            }
+        }
+        // 已被取消：已自动下播，直接熔断；否则：点开关+立即结束再熔断，循环停止
         if ([self text:joined containsAny:SNCancelledWords()]) {
+            self.adaptiveMode = NO;
             [self fuseNow];
         } else {
+            self.adaptiveMode = NO;   // 切到固定下播链，避免 chainDone 误判为开播完成
             self.chain = [self closeChain];
             self.stepIndex = 0;
             self.stepEnterTime = [NSDate date];
             self.fuseAfterClose = YES;
-            SNWriteLog(@"【违规下播】点确定后执行关播，完成后熔断");
+            SNWriteLog(@"【违规下播】点X/确定后执行关播(开关+立即结束)，完成后熔断、循环停止");
         }
+        [self refreshPanelInfo];
         return;
     }
 
-    // 2) 正在执行某条链
+    // 2) 自适应重开模式：按屏幕文字识别页面决定动作（不依赖固定步数）
+    if (self.adaptiveMode) {
+        [self runAdaptiveWithItems:items text:joined size:size];
+        return;
+    }
+
+    // 3) 正在执行固定的下播/违规链
     if (self.chain.count) {
         [self runCurrentStepWithItems:items text:joined size:size];
         return;
     }
 
-    // 3) 空闲：检查是否到关播/重开时间
-    if ([[NSDate date] timeIntervalSinceDate:self.nextFireDate] >= 0) {
-        if (self.nextIsClose) {
-            self.chain = [self closeChain];
-            SNWriteLog(@"到点：开始执行关播流程");
-        } else {
-            self.chain = [self openChain];
-            SNWriteLog(@"到点：开始执行重开流程");
+    // 3.5) 商品讲解子流程（直播中、空闲、且还没到下播时间时执行；下播优先）
+    BOOL beforeClose = self.nextIsClose &&
+        (!self.nextFireDate || [[NSDate date] timeIntervalSinceDate:self.nextFireDate] < 0);
+    if (beforeClose && (self.explainPhase > 0 ||
+        (self.nextExplainDate && [[NSDate date] timeIntervalSinceDate:self.nextExplainDate] >= 0))) {
+        if (self.explainPhase == 0) {
+            self.explainPhase = 1;
+            self.explainEnterTime = [NSDate date];
+            SNWriteLog(self.explainFirstDone
+                       ? @"到点：开始【重复讲解】（点购物袋→认准序号1→点取消讲解→点讲解→点空白收起）"
+                       : @"到点：开始【首次讲解】（点购物袋→认准序号1→点讲解→点空白收起）");
         }
-        self.stepIndex = 0;
-        self.stepEnterTime = [NSDate date];
-        [self runCurrentStepWithItems:items text:joined size:size];
+        [self runExplainWithItems:items text:joined size:size];
+        return;
+    }
+
+    // 4) 空闲：到下播时间 → 执行下播；下播后等 1~5 分 → 自动循环再开播
+    if (self.nextFireDate && [[NSDate date] timeIntervalSinceDate:self.nextFireDate] >= 0) {
+        if (self.nextIsClose) {
+            [self resetExplainState];   // 下播优先，清掉可能残留的讲解步骤
+            self.chain = [self closeChain];
+            SNWriteLog(@"到点：开始执行下播流程");
+            self.stepIndex = 0;
+            self.stepEnterTime = [NSDate date];
+            [self runCurrentStepWithItems:items text:joined size:size];
+        } else if (self.loopLeft > 0) {
+            SNWriteLog(@"到点：开始第 N 次循环开播");
+            [self startAdaptiveReopen];
+            [self runAdaptiveWithItems:items text:joined size:size];
+        }
     }
 }
 
 - (void)chainDone {
-    NSString *tag = self.fuseAfterClose ? @"违规下播" : (self.nextIsClose ? @"关播" : @"重开");
-    SNWriteLog([NSString stringWithFormat:@"【%@流程完成】", tag]);
+    BOOL wasAdaptiveOpen = self.adaptiveMode;   // YES=自适应开播流程完成（点到了「开启直播」）
+    SNWriteLog([NSString stringWithFormat:@"【%@流程完成】",
+        self.fuseAfterClose ? @"违规下播" : (wasAdaptiveOpen ? @"一键开播" : @"下播")]);
     self.chain = nil;
+    self.adaptiveMode = NO;
+    self.adaptiveFlags = [NSMutableSet set];
+    self.ruleLastRun = [NSMutableDictionary dictionary];
     if (self.fuseAfterClose) {
         [self fuseNow];
         return;
     }
-    if (self.nextIsClose) {
-        // 关播完成 → 等重开时间（仍从 T0 算起）
-        self.nextIsClose = NO;
-        self.nextFireDate = [self.cycleStart dateByAddingTimeInterval:[self reopenMin] * 60.0];
-    } else {
-        // 重开完成 → 新的一轮，T0 = 现在
+    if (wasAdaptiveOpen) {
+        // 开播成功 → 锁定本轮下播分钟（测试版固定 1 分钟；正式版含随机 40~50），开始下播倒计时
+        self.nextCloseMin = kSNTestMode ? kSNTestCloseMin : [self defaultCloseTotalMin];
         self.cycleStart = [NSDate date];
+        self.nextFireDate = [self.cycleStart dateByAddingTimeInterval:self.nextCloseMin * 60.0];
         self.nextIsClose = YES;
-        self.nextFireDate = [self.cycleStart dateByAddingTimeInterval:[self closeMin] * 60.0];
+        // 开播后马上执行一次「首次讲解」（延几秒防连续操作卡），之后按 explainGap 重复讲解
+        self.explainPhase = 0;
+        self.explainEnterTime = nil;
+        self.explainFirstDone = NO;   // 每轮开播第一次都按「首次讲解」(点讲解)
+        self.nextExplainDate = [[NSDate date] dateByAddingTimeInterval:kSNExplainDelay];
+        self.explainStatus = @"开播后即将点商品讲解";
+        SNWriteLog([NSString stringWithFormat:@"开播成功，%.0f 分钟后自动下播（循环剩 %ld 次）；%.0f 秒后执行首次商品讲解",
+                    self.nextCloseMin, (long)self.loopLeft, kSNExplainDelay]);
+    } else {
+        // 下播完成 → 清讲解状态，循环次数减 1，若还有次数则等（测试版 30 秒 / 正式版 1~5 分）再开播
+        [self resetExplainState];
+        if (self.loopLeft > 0) {
+            self.loopLeft -= 1;
+            [NSUserDefaults.standardUserDefaults setInteger:self.loopLeft forKey:kSNLoopLeftKey];
+            [NSUserDefaults.standardUserDefaults synchronize];
+        }
+        if (self.loopLeft <= 0) {
+            self.nextIsClose = NO;
+            self.nextFireDate = nil;
+            SNWriteLog(@"下播完成，循环次数已用完，已停止");
+        } else {
+            NSTimeInterval wait = kSNTestMode ? kSNTestReopenSec : [self defaultReopenWaitMin] * 60.0;
+            self.nextReopenMin = wait / 60.0;
+            self.nextFireDate = [[NSDate date] dateByAddingTimeInterval:wait];
+            self.nextIsClose = NO;
+            SNWriteLog([NSString stringWithFormat:@"下播完成，%.0f 秒后自动循环再开播（循环剩 %ld 次）",
+                        wait, (long)self.loopLeft]);
+        }
     }
+    [self refreshPanelInfo];
 }
 
 - (void)runCurrentStepWithItems:(NSArray<NSDictionary *> *)items text:(NSString *)joined size:(CGSize)size {
