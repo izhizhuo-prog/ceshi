@@ -280,7 +280,7 @@ static void SNWriteLog(NSString *line) {
 - (BOOL)isLiveRoomScreen:(NSString *)joined;
 - (void)enterLiveSessionWithReason:(NSString *)reason;
 - (void)toggleTouchSpyMode;
-- (void)spyLogTouch:(UITouch *)t;
+- (void)spyLogTouch:(UITouch *)t phase:(UITouchPhase)ph;
 @end
 
 @implementation SNAutomationEngine
@@ -321,7 +321,7 @@ static void SNWriteLog(NSString *line) {
     self.timer = [NSTimer scheduledTimerWithTimeInterval:kSNHeartbeat
                                                  target:self selector:@selector(scanOnce)
                                                userInfo:nil repeats:YES];
-    SNWriteLog([NSString stringWithFormat:@"【v1208 新版·跳过滚动识别器】启动：默认 %.0f 分钟后下播、下播后 1~5 分随机循环开播、共 %ld 次，点「一键开播」开始%@",
+    SNWriteLog([NSString stringWithFormat:@"【v1210 新版·透视修复+跳过滚动识别器】启动：默认 %.0f 分钟后下播、下播后 1~5 分随机循环开播、共 %ld 次，点「一键开播」开始%@",
                 [self defaultCloseTotalMin], (long)self.loopLeft, self.fused ? @"（当前已熔断）" : @""]);
 }
 
@@ -374,7 +374,7 @@ static void SNWriteLog(NSString *line) {
     // 左上角标题（带版本号水印，方便肉眼确认装的是不是最新版）
     UILabel *title = [[UILabel alloc] init];
     title.tag = 100;
-    title.text = @"一键开播 · 定时下播  v1208";
+    title.text = @"一键开播 · 定时下播  v1210";
     title.font = [UIFont boldSystemFontOfSize:14];
     title.textColor = [UIColor colorWithRed:0.35 green:0.38 blue:0.44 alpha:1];
     [panel addSubview:title];
@@ -889,23 +889,26 @@ static void SNWriteLog(NSString *line) {
     SNWriteLog(self.touchSpyMode
         ? @"【触摸透视已开启】现在用手指点一次卡住的按钮（如「添加商品」），真实触摸命中的 view、手势、状态都会写进日志，发给我即可一次定位"
         : @"【触摸透视已关闭】");
+    if (self.touchSpyMode) {
+        // 自检：确认 sendEvent 钩子能抓到真实触摸，避免「开了没记录」看不到原因
+        SNWriteLog(@"【触摸透视自检】钩子已就绪，请随手点一下屏幕，若出现「触摸透视[按下]」即表示工作正常");
+    }
 }
 
 // 触摸透视记录：真实触摸的命中 view、向上父链、每层挂着的手势及状态（只读不改）
-- (void)spyLogTouch:(UITouch *)t {
+- (void)spyLogTouch:(UITouch *)t phase:(UITouchPhase)ph {
     UIView *v = t.view;
     UIWindow *win = t.window;
     if (!v || !win) { SNWriteLog(@"触摸透视: 该触摸无 view/window，跳过"); return; }
-    NSString *ph;
-    switch (t.phase) {
-        case UITouchPhaseBegan: ph = @"按下"; break;
-        case UITouchPhaseEnded: ph = @"抬起"; break;
-        case UITouchPhaseMoved: return;              // 移动太吵不记
-        default: ph = @"其他"; break;
+    NSString *phStr;
+    switch (ph) {
+        case UITouchPhaseBegan: phStr = @"按下"; break;
+        case UITouchPhaseEnded: phStr = @"抬起"; break;
+        default: phStr = @"其他"; break;
     }
     NSMutableString *s = [NSMutableString stringWithFormat:
         @"触摸透视[%@] 坐标 %@ 命中 %@\n",
-        ph, NSStringFromCGPoint([t locationInView:win]), NSStringFromClass(v.class)];
+        phStr, NSStringFromCGPoint([t locationInView:win]), NSStringFromClass(v.class)];
     UIView *c = v;
     int depth = 0;
     while (c && depth < 8) {
@@ -919,7 +922,7 @@ static void SNWriteLog(NSString *line) {
         depth++;
     }
     // 抬起时顺带看手势最终状态：哪个识别器把这次点击接走了
-    if (t.phase == UITouchPhaseEnded) {
+    if (ph == UITouchPhaseEnded) {
         c = v; depth = 0;
         while (c && depth < 8) {
             for (UIGestureRecognizer *g in c.gestureRecognizers) {
@@ -3122,23 +3125,30 @@ static void SNWriteLog(NSString *line) {
 @end
 
 // 触摸透视：拦截真实触摸事件，记录用户手指按下/抬起时的命中链与手势状态（只记不点）
+// 关键：用公开 API event.allTouches（iOS 13+ 已无 _touches 私有键），并在 %orig 前抓
+// phase 快照，避免分发后 phase 变化漏记；分发后再读手势最终 state 判断谁接走了点击。
 %hook UIApplication
 - (void)sendEvent:(UIEvent *)event {
-    %orig;
+    SNAutomationEngine *eng = nil;
+    NSMutableArray *spies = nil;
     @try {
-        SNAutomationEngine *eng = [SNAutomationEngine shared];
-        if (!eng.touchSpyMode) return;
-        NSSet *all = nil;
-        @try { all = [event valueForKey:@"_touches"]; } @catch (NSException *e) {}
-        if (!all.count) { @try { all = [event valueForKey:@"touches"]; } @catch (NSException *e) {} }
-        if (!all.count) return;
-        for (UITouch *t in all) {
-            if (objc_getAssociatedObject(t, &kSNSyntheticKey)) continue;  // 跳过程序合成的
-            if (t.phase == UITouchPhaseBegan || t.phase == UITouchPhaseEnded) {
-                [eng spyLogTouch:t];
+        eng = [SNAutomationEngine shared];
+        if (eng.touchSpyMode) {
+            NSSet *all = event.allTouches;
+            for (UITouch *t in all) {
+                if (objc_getAssociatedObject(t, &kSNSyntheticKey)) continue;  // 跳过程序合成的
+                UITouchPhase ph = t.phase;
+                if (ph == UITouchPhaseBegan || ph == UITouchPhaseEnded) {
+                    if (!spies) spies = [NSMutableArray array];
+                    [spies addObject:@[t, @(ph)]];
+                }
             }
         }
     } @catch (NSException *e) {}
+    %orig;
+    for (NSArray *pair in spies) {
+        @try { [eng spyLogTouch:pair[0] phase:(UITouchPhase)[pair[1] integerValue]]; } @catch (NSException *e) {}
+    }
 }
 %end
 
