@@ -119,6 +119,35 @@ static void SNClearLog(void) {
     NSMutableArray *ring = SNLogRing();
     @synchronized (ring) { [ring removeAllObjects]; }
 }
+// 导出用：磁盘完整日志 + 内存环形缓冲（去重拼接），保证最新日志都在
+static NSString *SNFullLogText(void) {
+    NSMutableString *out = [NSMutableString string];
+    NSArray *paths = NSSearchPathForDirectoriesInDomains(NSDocumentDirectory, NSUserDomainMask, YES);
+    NSString *doc = paths.firstObject;
+    if (doc) {
+        NSString *p = [doc stringByAppendingPathComponent:@"sn_automation.log"];
+        NSString *disk = [NSString stringWithContentsOfFile:p encoding:NSUTF8StringEncoding error:nil];
+        if (disk.length) [out appendString:disk];
+    }
+    NSString *mem = SNRecentLogText();
+    if (mem.length) {
+        // 磁盘尾部与内存重叠时，只补内存最后 30 条，避免重复刷两遍
+        NSArray *lines = [mem componentsSeparatedByString:@"\n"];
+        NSUInteger from = lines.count > 30 ? lines.count - 30 : 0;
+        NSString *tail = [[lines subarrayWithRange:NSMakeRange(from, lines.count - from)]
+                          componentsJoinedByString:@"\n"];
+        NSString *lastLine = lines.lastObject ?: @"";
+        if (tail.length && lastLine.length && ![out containsString:lastLine]) {
+            if (out.length) [out appendString:@"\n"];
+            [out appendString:tail];
+        }
+    }
+    return out.length ? out : @"(暂无日志)";
+}
+static NSString *SNPageBookPath(void) {
+    NSArray *paths = NSSearchPathForDirectoriesInDomains(NSDocumentDirectory, NSUserDomainMask, YES);
+    return [[paths.firstObject ?: NSTemporaryDirectory() stringByAppendingPathComponent:@"sn_pages.json"] copy];
+}
 
 static void SNWriteLog(NSString *line) {
     NSString *ts = [NSDateFormatter localizedStringFromDate:[NSDate date]
@@ -205,6 +234,12 @@ static void SNWriteLog(NSString *line) {
 @property (nonatomic, copy)   NSString *lastShownLogLine;  // 日志窗口自动刷新：上次显示的最后一行
 @property (nonatomic, strong) NSDate  *lastAdaptiveTapTime; // 自适应：上次真实点击时刻（卡住看门狗）
 @property (nonatomic, assign) NSInteger stuckRecoverCount;  // 连续卡住自动退回次数
+// 页面图鉴 / 采集模式 / 日志导出
+@property (nonatomic, assign) BOOL     collectMode;         // YES=边玩边采集每个页面的文字与按钮坐标（只记不点）
+@property (nonatomic, strong) NSMutableArray<NSDictionary *> *pageBook; // 已采集页面库（自动存 sn_pages.json）
+@property (nonatomic, copy)   NSString *lastPageInfo;       // 诊断：当前处于哪一页（页面库匹配）
+@property (nonatomic, strong) UIButton *collectBtn;         // 面板「页面采集开关」
+@property (nonatomic, strong) UIButton *exportBtn;          // 日志窗口「导出日志」
 + (instancetype)shared;
 - (void)scheduleScan;
 @end
@@ -496,6 +531,17 @@ static void SNWriteLog(NSString *line) {
     [panel addSubview:logBtn];
     self.logBtn = logBtn;
 
+    // 「页面采集」开关：打开后随便玩 TikTok，程序自动记下每一屏的文字和按钮坐标（只记不点）
+    UIButton *collect = [UIButton buttonWithType:UIButtonTypeCustom];
+    collect.backgroundColor = [UIColor colorWithRed:0.86 green:0.95 blue:0.90 alpha:1];
+    collect.layer.cornerRadius = 10;
+    [collect setTitle:@"页面采集：关（打开后随便玩，自动记录每个界面）" forState:UIControlStateNormal];
+    [collect setTitleColor:[UIColor colorWithRed:0.10 green:0.48 blue:0.28 alpha:1] forState:UIControlStateNormal];
+    collect.titleLabel.font = [UIFont boldSystemFontOfSize:11];
+    [collect addTarget:self action:@selector(toggleCollectMode) forControlEvents:UIControlEventTouchUpInside];
+    [panel addSubview:collect];
+    self.collectBtn = collect;
+
     // 诊断信息：引擎 + 最近一次 OCR 文字 + 最近一次点击，方便真机定位
     UILabel *diag = [[UILabel alloc] init];
     diag.font = [UIFont systemFontOfSize:10];
@@ -518,10 +564,10 @@ static void SNWriteLog(NSString *line) {
     // 小圆图标：右侧靠上
     self.iconBtn.frame = CGRectMake(w - 50, h * 0.22, 36, 36);
 
-    // 面板：居中，宽 w-40，高 580（容纳下播时间/重开等待/循环次数三行 + 按钮 + 诊断 + 日志入口）
+    // 面板：居中，宽 w-40，高 616（容纳下播时间/重开等待/循环次数三行 + 按钮 + 采集开关 + 诊断 + 日志入口）
     CGFloat pw = w - 40;
-    CGFloat ph = 580;
-    self.panel.frame = CGRectMake(20, (h - ph) * 0.30, pw, ph);
+    CGFloat ph = 616;
+    self.panel.frame = CGRectMake(20, (h - ph) * 0.28, pw, ph);
 
     [self.panel viewWithTag:100].frame = CGRectMake(18, 16, 240, 24);       // 标题
     [self.panel viewWithTag:101].frame = CGRectMake(pw - 48, 12, 32, 32);   // X
@@ -551,20 +597,23 @@ static void SNWriteLog(NSString *line) {
 
     self.saveBtn.frame = CGRectMake(16, 340, pw - 32, 48);    // ▶ 一键开播
     self.reenableBtn.frame = CGRectMake(16, 340, pw - 32, 48);
-    self.testBtn.frame = CGRectMake(16, 396, pw - 32, 34);
-    self.logBtn.frame = CGRectMake(16, 436, pw - 32, 34);
-    self.stepLabel.frame = CGRectMake(16, 476, pw - 32, 20);
-    self.diagLabel.frame = CGRectMake(16, 500, pw - 32, 68);
+    self.testBtn.frame = CGRectMake(16, 396, pw - 32, 32);
+    self.logBtn.frame = CGRectMake(16, 434, pw - 32, 32);
+    self.collectBtn.frame = CGRectMake(16, 472, pw - 32, 32);
+    self.stepLabel.frame = CGRectMake(16, 510, pw - 32, 20);
+    self.diagLabel.frame = CGRectMake(16, 532, pw - 32, 76);
 
-    // 日志窗口：占屏中央大部分，可上下滚动，带「刷新 / 清空 / 关闭」
+    // 日志窗口：占屏中央大部分，可上下滚动，带「刷新 / 导出 / 清空 / 关闭」
     CGFloat lw = w - 30;
     CGFloat lh = h * 0.72;
     self.logPanel.frame = CGRectMake(15, (h - lh) * 0.5, lw, lh);
     [self.logPanel viewWithTag:201].frame = CGRectMake(16, 12, lw - 110, 28);      // 标题
     [self.logPanel viewWithTag:202].frame = CGRectMake(lw - 44, 10, 32, 32);       // 关闭 X
     self.logTextView.frame = CGRectMake(12, 48, lw - 24, lh - 100);
-    [self.logPanel viewWithTag:203].frame = CGRectMake(12, lh - 44, (lw - 32) * 0.5, 34); // 刷新
-    [self.logPanel viewWithTag:204].frame = CGRectMake(20 + (lw - 32) * 0.5, lh - 44, (lw - 32) * 0.5, 34); // 清空
+    CGFloat bw = (lw - 32 - 16) / 3.0;   // 三按钮均分，间距 8
+    [self.logPanel viewWithTag:203].frame = CGRectMake(12, lh - 44, bw, 34);           // 刷新
+    self.exportBtn.frame = CGRectMake(12 + bw + 8, lh - 44, bw, 34);                    // 导出
+    [self.logPanel viewWithTag:204].frame = CGRectMake(12 + (bw + 8) * 2, lh - 44, bw, 34); // 清空
 }
 
 - (void)ensureOverlay {
@@ -641,6 +690,17 @@ static void SNWriteLog(NSString *line) {
     [refresh addTarget:self action:@selector(refreshLogPanel) forControlEvents:UIControlEventTouchUpInside];
     [lp addSubview:refresh];
 
+    UIButton *export = [UIButton buttonWithType:UIButtonTypeCustom];
+    export.tag = 205;
+    export.backgroundColor = [UIColor colorWithRed:0.84 green:0.94 blue:0.99 alpha:1];
+    export.layer.cornerRadius = 9;
+    [export setTitle:@"导出日志" forState:UIControlStateNormal];
+    [export setTitleColor:[UIColor colorWithRed:0.06 green:0.42 blue:0.62 alpha:1] forState:UIControlStateNormal];
+    export.titleLabel.font = [UIFont boldSystemFontOfSize:12];
+    [export addTarget:self action:@selector(exportLog) forControlEvents:UIControlEventTouchUpInside];
+    [lp addSubview:export];
+    self.exportBtn = export;
+
     UIButton *clear = [UIButton buttonWithType:UIButtonTypeCustom];
     clear.tag = 204;
     clear.backgroundColor = [UIColor colorWithRed:0.99 green:0.90 blue:0.88 alpha:1];
@@ -688,6 +748,187 @@ static void SNWriteLog(NSString *line) {
 - (void)clearLogPanel {
     SNClearLog();
     [self refreshLogPanel];
+}
+
+#pragma mark - 日志导出 / 页面采集 / 页面图鉴
+
+// 一键导出：把完整运行日志 + 页面图鉴写成文件，弹系统分享（存文件/发微信/拷贝）
+- (void)exportLog {
+    NSString *logTxt = SNFullLogText();
+    NSDateFormatter *df = [[NSDateFormatter alloc] init];
+    df.dateFormat = @"yyyyMMdd_HHmm";
+    NSString *stamp = [df stringFromDate:[NSDate date]];
+    NSString *dir = NSTemporaryDirectory();
+    NSString *logPath = [dir stringByAppendingPathComponent:
+                         [NSString stringWithFormat:@"SN运行日志_%@.txt", stamp]];
+    [logTxt writeToFile:logPath atomically:YES encoding:NSUTF8StringEncoding error:nil];
+    NSMutableArray *items = [NSMutableArray arrayWithObject:[NSURL fileURLWithPath:logPath]];
+    NSArray *book = self.pageBook;
+    if (book.count) {
+        NSString *bookPath = [dir stringByAppendingPathComponent:
+                              [NSString stringWithFormat:@"SN页面图鉴_%@.json", stamp]];
+        NSData *jd = [NSJSONSerialization dataWithJSONObject:book options:NSJSONWritingPrettyPrinted error:nil];
+        [jd writeToFile:bookPath atomically:YES];
+        [items addObject:[NSURL fileURLWithPath:bookPath]];
+    }
+    // 顺便把纯文本也放进分享项，方便直接「拷贝」
+    [items addObject:logTxt];
+
+    UIViewController *host = nil;
+    UIWindow *win = [self baseWindow];
+    UIViewController *root = win.rootViewController;
+    while (root.presentedViewController) root = root.presentedViewController;
+    host = root;
+    if (!host) { SNWriteLog(@"导出失败：找不到可弹出的页面"); return; }
+    UIActivityViewController *av = [[UIActivityViewController alloc] initWithActivityItems:items
+                                                                    applicationActivities:nil];
+    av.popoverPresentationController.sourceView = self.exportBtn ?: self.panel;
+    av.popoverPresentationController.sourceRect = (self.exportBtn ?: self.panel).bounds;
+    [host presentViewController:av animated:YES completion:nil];
+    SNWriteLog([NSString stringWithFormat:@"导出日志：%lu 条页面图鉴 + 完整运行日志（选「存储到文件」或「拷贝」发我）",
+                (unsigned long)book.count]);
+}
+
+- (void)loadPageBook {
+    NSData *d = [NSData dataWithContentsOfFile:SNPageBookPath()];
+    if (d) {
+        NSArray *arr = [NSJSONSerialization JSONObjectWithData:d options:0 error:nil];
+        if ([arr isKindOfClass:[NSArray class]]) {
+            self.pageBook = [arr mutableCopy];
+            return;
+        }
+    }
+    self.pageBook = [NSMutableArray array];
+}
+
+- (void)savePageBook {
+    NSArray *book = self.pageBook ?: @[];
+    NSData *d = [NSJSONSerialization dataWithJSONObject:book options:0 error:nil];
+    [d writeToFile:SNPageBookPath() atomically:YES];
+}
+
+- (void)toggleCollectMode {
+    self.collectMode = !self.collectMode;
+    NSString *title = self.collectMode
+        ? @"页面采集：开（随便玩，正在记录每个界面）"
+        : @"页面采集：关（打开后随便玩，自动记录每个界面）";
+    [self.collectBtn setTitle:title forState:UIControlStateNormal];
+    self.collectBtn.backgroundColor = self.collectMode
+        ? [UIColor colorWithRed:0.78 green:0.92 blue:0.84 alpha:1]
+        : [UIColor colorWithRed:0.86 green:0.95 blue:0.90 alpha:1];
+    if (self.collectMode) {
+        [self loadPageBook];
+        SNWriteLog(@"【页面采集已开启】现在随便操作 TikTok，程序每 2 秒记一屏：有哪些文字、按钮和坐标（只记不点，不影响你玩）");
+    } else {
+        SNWriteLog([NSString stringWithFormat:@"【页面采集已关闭】共记录 %lu 个不同界面，已存页面图鉴",
+                    (unsigned long)self.pageBook.count]);
+    }
+}
+
+// 页面指纹匹配：用识别到的词集合与页面库求重合度，返回「页面#N 名字」；认不出则新建页面
+- (NSString *)matchPageForText:(NSString *)joined
+                         items:(NSArray<NSDictionary *> *)items
+                          size:(CGSize)size {
+    (void)size;
+    NSArray *sep = [joined componentsSeparatedByString:@" | "];
+    NSMutableSet *cur = [NSMutableSet set];
+    for (NSString *s in sep) {
+        NSString *t = [s stringByTrimmingCharactersInSet:[NSCharacterSet whitespaceAndNewlineCharacterSet]];
+        if (t.length >= 1) [cur addObject:t];
+    }
+    if (!cur.count) return @"(空屏)";
+
+    NSInteger bestIdx = -1;
+    double bestScore = 0;
+    for (NSInteger i = 0; i < (NSInteger)self.pageBook.count; i++) {
+        NSSet *known = [NSSet setWithArray:self.pageBook[i][@"words"] ?: @[]];
+        NSMutableSet *inter = [cur mutableCopy];
+        [inter intersectSet:known];
+        NSMutableSet *uni = [cur mutableCopy];
+        [uni unionSet:known];
+        double score = uni.count ? (double)inter.count / (double)uni.count : 0;
+        if (score > bestScore) { bestScore = score; bestIdx = i; }
+    }
+    if (bestIdx >= 0 && bestScore >= 0.45) {
+        NSMutableDictionary *p = [self.pageBook[bestIdx] mutableCopy];
+        NSInteger cnt = [p[@"count"] integerValue] + 1;
+        p[@"count"] = @(cnt);
+        self.pageBook[bestIdx] = p;
+        if (cnt % 5 == 0) [self savePageBook];   // 低频存盘，避免每轮写磁盘
+        return [NSString stringWithFormat:@"页面#%ld %@（重合%.0f%%）",
+                (long)bestIdx + 1, p[@"name"], bestScore * 100];
+    }
+    // 新页面：名字取前 3 个最短且非纯数字的识别词，最具辨识度
+    NSMutableArray *cand = [NSMutableArray arrayWithArray:cur.allObjects];
+    [cand sortUsingComparator:^NSComparisonResult(NSString *a, NSString *b) {
+        return a.length < b.length ? NSOrderedAscending : (a.length > b.length ? NSOrderedDescending : NSOrderedAscending);
+    }];
+    NSMutableArray *nameParts = [NSMutableArray array];
+    for (NSString *t in cand) {
+        if (t.length < 2) continue;
+        [nameParts addObject:t];
+        if (nameParts.count >= 3) break;
+    }
+    if (!nameParts.count) [nameParts addObjectsFromArray:[cand subarrayWithRange:NSMakeRange(0, MIN(2, cand.count))]];
+    NSString *name = [nameParts componentsJoinedByString:@"/"];
+    NSMutableArray *buttons = [NSMutableArray array];
+    for (NSDictionary *it in items) {
+        NSString *t = it[@"text"];
+        CGRect norm = [it[@"box"] CGRectValue];
+        CGFloat cx = norm.origin.x + norm.size.width * 0.5;
+        CGFloat cy = 1.0f - norm.origin.y - norm.size.height * 0.5;
+        [buttons addObject:@{ @"text": t, @"x": @(cx), @"y": @(cy) }];
+    }
+    [self.pageBook addObject:@{
+        @"name": name,
+        @"words": cur.allObjects,
+        @"buttons": buttons,
+        @"count": @1
+    }];
+    [self savePageBook];
+    SNWriteLog([NSString stringWithFormat:@"【新页面 #%lu】%@｜按钮(%lu): %@",
+                (unsigned long)self.pageBook.count, name, (unsigned long)buttons.count, joined]);
+    return [NSString stringWithFormat:@"页面#%lu %@（新）", (unsigned long)self.pageBook.count, name];
+}
+
+// 采集模式：只记录不点击，把当前屏登記进页面库并写一条清晰日志
+- (void)recordCollectPageWithItems:(NSArray<NSDictionary *> *)items
+                              text:(NSString *)joined
+                              size:(CGSize)size {
+    (void)size;
+    // 从 items 自行拼接（采集模式调用时不依赖外部 text），并过滤浮层自身词
+    NSMutableArray *texts = [NSMutableArray array];
+    NSArray *overlayWords = @[@"[SN]", @"页面采集", @"点这里", @"自动关播", @"倒计时",
+                              @"重新启用", @"执行中", @"已因违规", @"设置自动", @"运行日志",
+                              @"导出日志", @"清空日志", @"一键开播", @"立即测识别", @"查看运行日志"];
+    NSMutableArray *clean = [NSMutableArray array];
+    for (NSDictionary *it in items) {
+        NSString *t = it[@"text"];
+        BOOL selfWord = NO;
+        for (NSString *w in overlayWords) { if ([t containsString:w]) { selfWord = YES; break; } }
+        if (!selfWord) { [clean addObject:it]; [texts addObject:t]; }
+    }
+    items = clean;
+    joined = texts.count ? [texts componentsJoinedByString:@" | "] : @"(无文字)";
+    NSString *info = [self matchPageForText:joined items:items size:size];
+    self.lastPageInfo = info;
+    // 同一屏不重复刷日志
+    if (![joined isEqualToString:self.lastLoggedOcr]) {
+        self.lastLoggedOcr = joined;
+        SNWriteLog([@"【采集】" stringByAppendingString:info]);
+        // 把每个按钮的归一化坐标也列出来，方便后续自动寻点
+        NSMutableArray *parts = [NSMutableArray array];
+        for (NSDictionary *it in items) {
+            NSString *t = it[@"text"];
+            CGRect norm = [it[@"box"] CGRectValue];
+            CGFloat cx = norm.origin.x + norm.size.width * 0.5;
+            CGFloat cy = 1.0f - norm.origin.y - norm.size.height * 0.5;
+            [parts addObject:[NSString stringWithFormat:@"%@(%.2f,%.2f)", t, cx, cy]];
+        }
+        if (parts.count) {
+            SNWriteLog([@"  按钮坐标: " stringByAppendingString:[parts componentsJoinedByString:@" | "]]);
+        }
+    }
 }
 
 // 统一用总秒数向下拆分，避免出现「1分59秒」这种 59.9 秒却显示 119 秒的错误
@@ -771,7 +1012,8 @@ static void SNWriteLog(NSString *line) {
     NSString *ocr = self.lastOcrText.length > 140
         ? [self.lastOcrText substringToIndex:140] : (self.lastOcrText ?: @"(尚未识别)");
     NSString *tap = self.lastTapInfo ?: @"(尚未点击)";
-    self.diagLabel.text = [NSString stringWithFormat:@"引擎:中文优先\n识别:%@\n点击:%@", ocr, tap];
+    NSString *page = self.lastPageInfo ?: @"(未匹配页面)";
+    self.diagLabel.text = [NSString stringWithFormat:@"页面:%@\n识别:%@\n点击:%@", page, ocr, tap];
     self.diagLabel.hidden = NO;
 }
 
@@ -1035,6 +1277,8 @@ static void SNWriteLog(NSString *line) {
                         text:(NSString *)joined
                         size:(CGSize)size {
     NSDate *now = [NSDate date];
+    // 自动识别当前处于哪一页（用采集到的页面图鉴比对），显示到面板诊断行
+    if (self.pageBook) self.lastPageInfo = [self matchPageForText:joined items:items size:size];
     // 卡住自愈看门狗：自适应开播中若超过 20 秒没有任何真实点击进展
     // （例如卡在相机页、OCR 既认不出「直播」也认不出 X），自动点左上 X 退回、
     // 清空规则冷却与状态标记，重走流程，绝不让程序一直卡着没动作。
@@ -1134,7 +1378,36 @@ static void SNWriteLog(NSString *line) {
     // 节流：距上次真实点击超过 6 秒才写一条，避免刷屏，让用户看到「卡在哪、认到什么」。
     if (self.lastAdaptiveTapTime &&
         [now timeIntervalSinceDate:self.lastAdaptiveTapTime] > 6.0) {
-        SNWriteLog([@"自适应：连续无动作（等待/冷却/未匹配）｜识别:" stringByAppendingString:joined]);
+        SNWriteLog([@"自适应：连续无动作（等待/冷却/未匹配）｜当前:" stringByAppendingString:
+                    [self.lastPageInfo ?: @"未匹配页面" stringByAppendingString:
+                     [@"｜识别:" stringByAppendingString:joined]]]);
+        // 把当前屏所有可点按钮的坐标列出来，方便对照页面图鉴补规则
+        NSMutableArray *parts = [NSMutableArray array];
+        for (NSDictionary *it in items) {
+            CGRect norm = [it[@"box"] CGRectValue];
+            CGFloat cx = norm.origin.x + norm.size.width * 0.5;
+            CGFloat cy = 1.0f - norm.origin.y - norm.size.height * 0.5;
+            [parts addObject:[NSString stringWithFormat:@"%@(%.2f,%.2f)", it[@"text"], cx, cy]];
+        }
+        if (parts.count) {
+            SNWriteLog([@"  当前页按钮: " stringByAppendingString:[parts componentsJoinedByString:@" | "]]);
+        }
+        // 智能寻点兜底：规则没覆盖到的页面，只要认出明确动作词就自动点（低误伤词表）
+        NSArray *smartWords = @[@"全部添加", @"添加商品", @"直播商品集", @"TikTok Shop",
+                                @"开启直播", @"开始直播", @"立即开播", @"完成"];
+        for (NSString *kw in smartWords) {
+            CGPoint sp;
+            if ([self items:items hitKeyword:@[kw] size:size tapX:0.5 minY:0.10 maxY:0.98 point:&sp]) {
+                [self tapAtPoint:sp];
+                [self markTap];
+                self.lastAdaptiveTapTime = now;
+                self.lastTapOcrText = joined;
+                self.lastAdaptiveTapTag = @"smart_find";
+                SNWriteLog([NSString stringWithFormat:@"智能寻点：未匹配规则但认出「%@」，自动点(%.0f,%.0f)",
+                            kw, sp.x, sp.y]);
+                return;
+            }
+        }
     }
 }
 
@@ -1638,6 +1911,32 @@ static void SNWriteLog(NSString *line) {
     }
     // 每次心跳只刷新浮条倒计时（纯 UI，不抓屏不 OCR，几乎零开销）
     [self updateOverlayWithText:nil];
+
+    // 页面采集模式：每 2 秒全屏 OCR 一次，只记每个界面的文字和按钮坐标，绝不点击
+    if (self.collectMode) {
+        if (self.lastScanTime && [[NSDate date] timeIntervalSinceDate:self.lastScanTime] < 2.0) return;
+        self.lastScanTime = [NSDate date];
+        self.scanning = YES;
+        @autoreleasepool {
+            UIImage *img = [self captureScreenOnMain];
+            if (!img) { self.scanning = NO; return; }
+            CGSize imgSize = img.size;
+            __weak typeof(self) weakSelf = self;
+            dispatch_async(dispatch_get_global_queue(DISPATCH_QUEUE_PRIORITY_LOW, 0), ^{
+                @autoreleasepool {
+                    [weakSelf ocrImage:img centerOnly:NO completion:^(NSArray<NSDictionary *> *items) {
+                        dispatch_async(dispatch_get_main_queue(), ^{
+                            [weakSelf recordCollectPageWithItems:items text:@"" size:imgSize];
+                            [weakSelf refreshPanelInfo];
+                            weakSelf.scanning = NO;
+                        });
+                    }];
+                }
+            });
+        }
+        return;
+    }
+
     if (self.fused) return;
 
     // 测试版：点「一键开播」后延迟到点，启动自适应开播
