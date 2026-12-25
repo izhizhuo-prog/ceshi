@@ -342,7 +342,7 @@ static void SNWriteLog(NSString *line) {
                                                  target:self selector:@selector(scanOnce)
                                                userInfo:nil repeats:YES];
     NSInteger dylibCnt = SNSimnoteDylibCount();
-    SNWriteLog([NSString stringWithFormat:@"【v1221 新版·圆圈坐标再校准+辅助激活+重复注入自检】启动：默认 %.0f 分钟后下播、下播后 1~5 分随机循环开播、共 %ld 次，点「一键开播」开始%@",
+    SNWriteLog([NSString stringWithFormat:@"【v1222 新版·圆圈坐标再校准+辅助激活+重复注入自检】启动：默认 %.0f 分钟后下播、下播后 1~5 分随机循环开播、共 %ld 次，点「一键开播」开始%@",
                 [self defaultCloseTotalMin], (long)self.loopLeft, self.fused ? @"（当前已熔断）" : @""]);
     if (dylibCnt > 1) {
         SNWriteLog([NSString stringWithFormat:@"⚠️【重复注入警告】检测到进程内加载了 %ld 份 simnote dylib！旧版会抢着点击导致新版改动全部无效，请到 TrollFools 把 TikTok 里所有 simnote 注入全部移除，只重新注入这 1 份最新版，再彻底杀掉 TikTok 后台重开",
@@ -401,7 +401,7 @@ static void SNWriteLog(NSString *line) {
     // 左上角标题（带版本号水印，方便肉眼确认装的是不是最新版）
     UILabel *title = [[UILabel alloc] init];
     title.tag = 100;
-    title.text = @"一键开播 · 定时下播  v1221";
+    title.text = @"一键开播 · 定时下播  v1222";
     title.font = [UIFont boldSystemFontOfSize:14];
     title.textColor = [UIColor colorWithRed:0.35 green:0.38 blue:0.44 alpha:1];
     [panel addSubview:title];
@@ -1198,8 +1198,8 @@ static void SNWriteLog(NSString *line) {
     // 用户不用发日志、看一眼右上角就能确认是否只剩 1 份新版在运行。
     NSInteger dc = SNSimnoteDylibCount();
     NSString *prefix = dc > 1
-        ? [NSString stringWithFormat:@"⚠%ld份 v1221 ", (long)dc]
-        : @"v1221 ";
+        ? [NSString stringWithFormat:@"⚠%ld份 v1222 ", (long)dc]
+        : @"v1222 ";
     NSString *txt = [prefix stringByAppendingString:[self miniStatusText]];
     if (![txt isEqualToString:[self.iconBtn titleForState:UIControlStateNormal]]) {
         [self.iconBtn setTitle:txt forState:UIControlStateNormal];
@@ -1478,11 +1478,14 @@ static void SNWriteLog(NSString *line) {
         // 9) 「直播商品组合」页 → 点第一个商品集左侧圆圈选中
         // 商品集名字是随机的，绝不能写死或作为识别依据；
         // 用 firstDot 按通用「件商品」行定位最靠上的第一个商品集，再点其左侧圆圈。
+        // 1500 日志决定性对照：同页「点直播商品集」(98,134) 走通用引擎 tapAtPoint 成功
+        // （打出「通用点击·驱动识别器成功: LynxTouchHandler state=3 + UITapGestureRecognizer state=3
+        // on HybridLynxView」），而圆圈走 setDot 专用通道只发合成触摸、不驱动任何识别器→永远选不中。
+        // 故圆圈改回走通用引擎（不再 setDot），坐标已对准圆圈本体 (43,137)，命中 18.67×18.67 UILynxView。
         @{ @"name": @"选商品集圆圈", @"tag": @"pick_dot", @"cooldown": @6,
            @"when": @[@"直播商品组合", @"LIVE product set"],
            @"forbidFlag": @"pickedSet",
            @"firstDot": @YES,
-           @"setDot": @YES,
            @"flagSet": @"pickedSet" },
 
         // 10) 已选中商品集 → 点底部「全部添加」
@@ -1495,23 +1498,20 @@ static void SNWriteLog(NSString *line) {
         @{ @"name": @"点全部添加", @"tag": @"add_all", @"cooldown": @6,
            @"when": @[@"全部添加", @"Add all"],
            @"requireFlag": @"pickedSet",
-           @"tapKeyword": @[@"全部添加", @"Add all"], @"minY": @0.80,
-           @"setDot": @YES, @"driveLynx": @YES },   // 「全部添加」是普通按钮，额外驱动 LynxTouchHandler 复刻 1214 成功路径
+           @"tapKeyword": @[@"全部添加", @"Add all"], @"minY": @0.80 },
 
         // 11) 「结果 / 多少件商品已加入直播」页 → 点左上 <
         //     命中即视为商品已加好（didAddGoods 不可逆），此后绝不再返回去重加商品。
         @{ @"name": @"结果页点返回", @"tag": @"result_back", @"cooldown": @6,
            @"when": @[@"已加入直播", @"件商品已加入"],
-           @"flagSet": @"didAddGoods", @"tapPoint": pBack,
-           @"setDot": @YES },   // 返回箭头是 LynxSVGView，走真手指式合成触摸（用户手动点透视证实）
+           @"flagSet": @"didAddGoods", @"tapPoint": pBack },
 
         // 11.5) 结果页返回后回到「直播商品组合」页（商品已加好）→ 点左上 < 退回商品列表，
         //       这是「返回两次」的第二次；绝不再点「选商品集圆圈/全部添加」（此前就是在这里死循环）。
         @{ @"name": @"加好后从商品集返回", @"tag": @"after_add_back", @"cooldown": @6,
            @"when": @[@"直播商品组合", @"全部添加"],
            @"requireFlag": @"didAddGoods",
-           @"tapPoint": pBack,
-           @"setDot": @YES },
+           @"tapPoint": pBack },
 
         // 12) 商品半屏「完成」：检测到商品序号，或已确认加好商品(didAddGoods) → 点「完成」
         @{ @"name": @"确认有商品→点完成", @"tag": @"goods_done", @"cooldown": @6,
@@ -3308,7 +3308,10 @@ static void SNWriteLog(NSString *line) {
     if (!fired) {
         UIView *dView = hit;
         int dDepth = 0;
-        while (dView && dDepth < 8 && !fired) {
+        // 放宽到 16 层：圆圈的命中链 L0~L7 全是 UILynxView，LynxTouchHandler 挂在更上层
+        // HybridLynxView，深度 8 爬不到；15:00:12「点直播商品集」成功正是驱动了它的
+        // LynxTouchHandler state=3 + UITapGestureRecognizer state=3。
+        while (dView && dDepth < 16 && !fired) {
             for (UIGestureRecognizer *g in dView.gestureRecognizers) {
                 if (!g.enabled) continue;
                 // 1234 日志：snTapLynxAtPoint 先发的合成触摸可能把 LynxTouchHandler 推到
