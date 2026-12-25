@@ -214,7 +214,7 @@ static void SNWriteLog(NSString *line) {
                                                  target:self selector:@selector(scanOnce)
                                                userInfo:nil repeats:YES];
     SNWriteLog([NSString stringWithFormat:@"启动：默认 %.0f 分钟后下播、下播后 1~5 分随机循环开播、共 %ld 次，点「一键开播」开始%@",
-                [self defaultCloseTotalMin], (long)self.loopLeft, self.fused ? "（当前已熔断）" : ""]);
+                [self defaultCloseTotalMin], (long)self.loopLeft, self.fused ? @"（当前已熔断）" : @""]);
 }
 
 #pragma mark - 浮条 UI
@@ -486,7 +486,6 @@ static void SNWriteLog(NSString *line) {
     card.frame = CGRectMake(16, 110, pw - 32, 216);
     CGFloat fw = 70;    // 输入框宽
     CGFloat fx = pw - 32 - fw - 12;   // 输入框右对齐 x
-    CGFloat labelW = fx - 22;
 
     // 第一行：下播时间（标签 + 小时框/时 + 分钟框/分）
     [card viewWithTag:103].frame = CGRectMake(14, 10, 120, 24);             // 「下播时间」
