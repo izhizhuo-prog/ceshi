@@ -280,7 +280,7 @@ static void SNWriteLog(NSString *line) {
 - (BOOL)snFireBottomLiveGestureInWindow:(UIWindow *)win;
 - (BOOL)snTapCollectionCellAtPoint:(CGPoint)point inWindow:(UIWindow *)win hit:(UIView *)hit;
 - (BOOL)snTapLynxAtPoint:(CGPoint)point inWindow:(UIWindow *)win hit:(UIView *)hit;
-- (BOOL)snTapSetDotAtPoint:(CGPoint)point inWindow:(UIWindow *)win;
+- (BOOL)snTapSetDotAtPoint:(CGPoint)point inWindow:(UIWindow *)win driveLynx:(BOOL)driveLynx;
 - (BOOL)isLiveRoomScreen:(NSString *)joined;
 - (void)enterLiveSessionWithReason:(NSString *)reason;
 - (void)toggleTouchSpyMode;
@@ -327,7 +327,7 @@ static void SNWriteLog(NSString *line) {
     self.timer = [NSTimer scheduledTimerWithTimeInterval:kSNHeartbeat
                                                  target:self selector:@selector(scanOnce)
                                                userInfo:nil repeats:YES];
-    SNWriteLog([NSString stringWithFormat:@"【v1218 新版·常驻倒计时浮条】启动：默认 %.0f 分钟后下播、下播后 1~5 分随机循环开播、共 %ld 次，点「一键开播」开始%@",
+    SNWriteLog([NSString stringWithFormat:@"【v1219 新版·圆圈坐标对准+真手指式触摸+返回两次】启动：默认 %.0f 分钟后下播、下播后 1~5 分随机循环开播、共 %ld 次，点「一键开播」开始%@",
                 [self defaultCloseTotalMin], (long)self.loopLeft, self.fused ? @"（当前已熔断）" : @""]);
 }
 
@@ -380,7 +380,7 @@ static void SNWriteLog(NSString *line) {
     // 左上角标题（带版本号水印，方便肉眼确认装的是不是最新版）
     UILabel *title = [[UILabel alloc] init];
     title.tag = 100;
-    title.text = @"一键开播 · 定时下播  v1218";
+    title.text = @"一键开播 · 定时下播  v1219";
     title.font = [UIFont boldSystemFontOfSize:14];
     title.textColor = [UIColor colorWithRed:0.35 green:0.38 blue:0.44 alpha:1];
     [panel addSubview:title];
@@ -1469,20 +1469,22 @@ static void SNWriteLog(NSString *line) {
            @"when": @[@"全部添加", @"Add all"],
            @"requireFlag": @"pickedSet",
            @"tapKeyword": @[@"全部添加", @"Add all"], @"minY": @0.80,
-           @"setDot": @YES },   // 与圆圈共用 Lynx 可靠点击通道（先复位手势+专门驱动 LynxTouchHandler）
+           @"setDot": @YES, @"driveLynx": @YES },   // 「全部添加」是普通按钮，额外驱动 LynxTouchHandler 复刻 1214 成功路径
 
         // 11) 「结果 / 多少件商品已加入直播」页 → 点左上 <
         //     命中即视为商品已加好（didAddGoods 不可逆），此后绝不再返回去重加商品。
         @{ @"name": @"结果页点返回", @"tag": @"result_back", @"cooldown": @6,
            @"when": @[@"已加入直播", @"件商品已加入"],
-           @"flagSet": @"didAddGoods", @"tapPoint": pBack },
+           @"flagSet": @"didAddGoods", @"tapPoint": pBack,
+           @"setDot": @YES },   // 返回箭头是 LynxSVGView，走真手指式合成触摸（用户手动点透视证实）
 
         // 11.5) 结果页返回后回到「直播商品组合」页（商品已加好）→ 点左上 < 退回商品列表，
-        //       绝不再点「选商品集圆圈/全部添加」（此前就是在这里死循环）。
+        //       这是「返回两次」的第二次；绝不再点「选商品集圆圈/全部添加」（此前就是在这里死循环）。
         @{ @"name": @"加好后从商品集返回", @"tag": @"after_add_back", @"cooldown": @6,
            @"when": @[@"直播商品组合", @"全部添加"],
            @"requireFlag": @"didAddGoods",
-           @"tapPoint": pBack },
+           @"tapPoint": pBack,
+           @"setDot": @YES },
 
         // 12) 商品半屏「完成」：检测到商品序号，或已确认加好商品(didAddGoods) → 点「完成」
         @{ @"name": @"确认有商品→点完成", @"tag": @"goods_done", @"cooldown": @6,
@@ -1656,7 +1658,7 @@ static void SNWriteLog(NSString *line) {
         // 选商品集圆圈走专用干净通道： Lynx 单选圆圈靠原生 touch 分发，
         // 通用引擎会去直调/驱动那条 UILongPressGestureRecognizer 把它推到 Failed(5) 反而干扰选中。
         if ([r[@"setDot"] boolValue]) {
-            [self snTapSetDotAtPoint:p inWindow:[self baseWindow]];
+            [self snTapSetDotAtPoint:p inWindow:[self baseWindow] driveLynx:[r[@"driveLynx"] boolValue]];
         } else {
             [self tapAtPoint:p];
         }
@@ -2211,14 +2213,20 @@ static void SNWriteLog(NSString *line) {
         CGFloat cy = 1.0f - norm.origin.y - norm.size.height * 0.5;
         if (cy < bestGoodsCy) bestGoodsCy = cy;
     }
-    CGFloat cy = 0.155;
-    if (bestTitleCy < 1.5)      cy = bestTitleCy;          // 命中商品集名称行，最准
-    else if (bestGoodsCy < 1.5) cy = bestGoodsCy - 0.020;  // 兜底：描述行上方
-    if (cy < 0.12) cy = 0.12;
-    if (cy > 0.20) cy = 0.20;
-    *outPoint = CGPointMake(0.12 * size.width, cy * size.height);
+    // 1324 触摸透视铁证：用户手动点中圆圈的真实坐标是 (34.67, 142.67)，
+    // 对应归一化 (0.089, 0.169)，命中 18.67×18.67 的 UILynxView 圆圈。
+    // 旧版点 (0.12, 0.155)=(47,131) 距圆心 17px，完全在圆圈外，故圆圈从未选中！
+    // 实测关系：名称行「⑦ 2033>」cy=0.1549、描述行「21件商品」cy=0.1751，
+    // 圆圈中心 cy=0.169 = 描述行cy - 0.006 = 名称行cy + 0.014。
+    CGFloat dotCy = 0.169;
+    if (bestGoodsCy < 1.5)      dotCy = bestGoodsCy - 0.006;   // 最准：描述行上方一点
+    else if (bestTitleCy < 1.5) dotCy = bestTitleCy + 0.014;   // 兜底：名称行下方一点
+    if (dotCy < 0.14) dotCy = 0.14;
+    if (dotCy > 0.20) dotCy = 0.20;
+    CGFloat dotX = 0.089 * size.width;
+    *outPoint = CGPointMake(dotX, dotCy * size.height);
     SNWriteLog([NSString stringWithFormat:@"选圆圈定位: 商品集行cy=%.3f 件商品行cy=%.3f → 圆圈(%.0f,%.0f)",
-                bestTitleCy, bestGoodsCy, 0.12 * size.width, cy * size.height]);
+                bestTitleCy, bestGoodsCy, dotX, dotCy * size.height]);
     return YES;
 }
 
@@ -2958,7 +2966,7 @@ static void SNWriteLog(NSString *line) {
 //   ② 发一遍干净合成触摸（Began→Moved→Ended，带 _path/_isTap）
 //   ③ 专门驱动 LynxTouchHandler 走到 Ended（不碰会 Failed 的 UILongPress）
 //   ④ 辅助功能激活兜底
-- (BOOL)snTapSetDotAtPoint:(CGPoint)point inWindow:(UIWindow *)win {
+- (BOOL)snTapSetDotAtPoint:(CGPoint)point inWindow:(UIWindow *)win driveLynx:(BOOL)driveLynx {
     if (!win) return NO;
     BOOL ih = self.iconBtn.hidden, ph = self.panel.hidden, lh = self.logPanel.hidden;
     CGFloat ia = self.iconBtn.alpha, pa = self.panel.alpha, la = self.logPanel.alpha;
@@ -2982,51 +2990,14 @@ static void SNWriteLog(NSString *line) {
             }
         }
 
-        // ② 专门驱动 LynxTouchHandler（1214 成功路径的决定性一步）：
-        //    给它喂同一套 Began→Moved→Ended，让它走到 state=3(Ended) 触发 Lynx 内部点击。
-        //    跳过名字含 ScrollView/DragAutoScroll 的滚动识别器，也绝不碰 UILongPressGestureRecognizer。
-        //    必须先做这一步且成功即返回：单选圆圈若连点两次，第二次会把它取消选中。
-        BOOL droveLynx = NO;
-        for (UIView *a in chain) {
-            for (UIGestureRecognizer *g in a.gestureRecognizers) {
-                NSString *gcls = NSStringFromClass(g.class);
-                if (!g.enabled) continue;
-                if ([gcls containsString:@"Lynx"] &&
-                    ![gcls containsString:@"ScrollView"] &&
-                    ![gcls containsString:@"DragAutoScroll"]) {
-                    @try { [g reset]; } @catch (NSException *e) {}
-                    NSInteger tid2 = (NSInteger)(arc4random_uniform(100000) + 1);
-                    double t1 = NSProcessInfo.processInfo.systemUptime;
-                    UITouch *gt = [self snTouchAt:point inWindow:win view:hit
-                                            phase:UITouchPhaseBegan identifier:tid2];
-                    @try { [gt setValue:touchPath forKey:@"_path"]; } @catch (NSException *e) {}
-                    NSSet *gts = [NSSet setWithObject:gt];
-                    UIEvent *gev = [self snEventWithTouches:gts inWindow:win];
-                    @try {
-                        [gt setValue:@(t1) forKey:@"_timestamp"];
-                        [g touchesBegan:gts withEvent:gev];
-                        [gt setValue:@(UITouchPhaseMoved) forKey:@"_phase"];
-                        [gt setValue:@(t1 + 0.02) forKey:@"_timestamp"];
-                        [g touchesMoved:gts withEvent:gev];
-                        [gt setValue:@(UITouchPhaseEnded) forKey:@"_phase"];
-                        [gt setValue:@(t1 + 0.08) forKey:@"_timestamp"];
-                        [g touchesEnded:gts withEvent:gev];
-                    } @catch (NSException *e) { continue; }
-                    NSInteger st = g.state;
-                    if (st == UIGestureRecognizerStateEnded || st == UIGestureRecognizerStateChanged) {
-                        droveLynx = YES;
-                        SNWriteLog([NSString stringWithFormat:@"Lynx按钮·驱动识别器成功: %@ state=%ld on %@ (%.0f,%.0f)",
-                                    gcls, (long)st, NSStringFromClass(a.class), point.x, point.y]);
-                    } else {
-                        SNWriteLog([NSString stringWithFormat:@"Lynx按钮·驱动识别器未触发: %@ state=%ld on %@",
-                                    gcls, (long)st, NSStringFromClass(a.class)]);
-                    }
-                }
-            }
-        }
-        if (droveLynx) return YES;
-
-        // ③ 驱动 LynxTouchHandler 未成功：兜底发一遍干净合成触摸（Began→Moved→Ended，带 _path/_isTap）
+        // ② 1324 触摸透视铁证：圆圈是 18.67×18.67 的 UILynxView，命中链上没有任何
+        //    UIGestureRecognizer，靠 Lynx 引擎在 touches 方法里把触摸转成点击。
+        //    旧版②去驱动更上层 HybridLynxView 的 LynxTouchHandler，即便 state=3 也
+        //    与圆圈无关（点根本没落在圆圈上），还 return YES 短路了真正有效的合成触摸。
+        //    现在改为完全复刻真手指的一次按下→抬起：
+        //      B) 一次完整合成触摸 Began→Moved→Ended（同一个 UITouch + _path + _isTap）
+        //      B2) 对命中链上重写 touches 的 view 补发同一 touch 的 touchesBegan/Ended
+        //    这是同一次逻辑点击，绝不发两遍（单选圆圈连点两次会取消选中）。
         NSInteger tid = (NSInteger)(arc4random_uniform(100000) + 1);
         double t0 = NSProcessInfo.processInfo.systemUptime;
         UITouch *touch = [self snTouchAt:point inWindow:win view:hit
@@ -3039,33 +3010,66 @@ static void SNWriteLog(NSString *line) {
         @try { [event setValue:@{ NSStringFromClass(hit.class): touches } forKey:@"_touchesForView"]; } @catch (NSException *e) {}
         [[UIApplication sharedApplication] sendEvent:event];                    // Began
         [touch setValue:@(UITouchPhaseMoved) forKey:@"_phase"];
-        [touch setValue:@(t0 + 0.02) forKey:@"_timestamp"];
+        [touch setValue:@(t0 + 0.03) forKey:@"_timestamp"];
         [[UIApplication sharedApplication] sendEvent:event];                    // Moved
         [touch setValue:@(UITouchPhaseEnded) forKey:@"_phase"];
-        [touch setValue:@(t0 + 0.08) forKey:@"_timestamp"];
+        [touch setValue:@(t0 + 0.09) forKey:@"_timestamp"];
         [[UIApplication sharedApplication] sendEvent:event];                    // Ended
 
-        // ④ 辅助功能激活兜底（找 frame 覆盖落点的可访问元素）
-        for (UIView *a in chain) {
-            NSArray *axEls = nil;
-            @try { axEls = a.accessibilityElements; } @catch (NSException *e) {}
-            for (id el in axEls) {
-                if (![el respondsToSelector:@selector(accessibilityActivate)]) continue;
-                CGRect af = CGRectZero;
-                @try { af = [el accessibilityFrame]; } @catch (NSException *e) {}
-                if (!CGRectIsEmpty(af) && CGRectContainsPoint(af, point)) {
-                    BOOL act = NO;
-                    @try { act = [el accessibilityActivate]; } @catch (NSException *e) {}
-                    if (act) {
-                        SNWriteLog([NSString stringWithFormat:@"Lynx按钮·辅助激活成功: %@ on %@ (%.0f,%.0f)",
-                                    NSStringFromClass([el class]), NSStringFromClass(a.class), point.x, point.y]);
-                        return YES;
+        // B2) 补发同一 touch 给真正重写 touches 的 Lynx view（渲染引擎入口）
+        UIView *tv = hit;
+        while (tv) {
+            if (tv.userInteractionEnabled && SNClassOverridesTouches(tv.class)) {
+                @try {
+                    [touch setValue:@(UITouchPhaseBegan) forKey:@"_phase"];
+                    [tv touchesBegan:touches withEvent:event];
+                    [touch setValue:@(UITouchPhaseEnded) forKey:@"_phase"];
+                    [tv touchesEnded:touches withEvent:event];
+                } @catch (NSException *e) {}
+                break;
+            }
+            tv = tv.superview;
+        }
+        SNWriteLog([NSString stringWithFormat:@"Lynx按钮·真手指式合成触摸已发: hit=%@ frame=%@ (%.0f,%.0f)",
+                    NSStringFromClass(hit.class), NSStringFromCGRect(hit.frame), point.x, point.y]);
+
+        // ③ 「全部添加」这类普通按钮（非单选圆圈）：额外驱动命中链上非滚动的 Lynx 识别器，
+        //    复刻 1214 成功路径的「驱动识别器成功 LynxTouchHandler state=3 on HybridLynxView」。
+        //    圆圈/返回箭头 driveLynx=NO，绝不走这里，避免连点把单选圆圈取消选中。
+        if (driveLynx) {
+            for (UIView *a in chain) {
+                for (UIGestureRecognizer *g in a.gestureRecognizers) {
+                    NSString *gcls = NSStringFromClass(g.class);
+                    if (!g.enabled) continue;
+                    if ([gcls containsString:@"Lynx"] &&
+                        ![gcls containsString:@"ScrollView"] &&
+                        ![gcls containsString:@"DragAutoScroll"]) {
+                        @try { [g reset]; } @catch (NSException *e) {}
+                        NSInteger tid2 = (NSInteger)(arc4random_uniform(100000) + 1);
+                        double t1 = NSProcessInfo.processInfo.systemUptime;
+                        UITouch *gt = [self snTouchAt:point inWindow:win view:hit
+                                                phase:UITouchPhaseBegan identifier:tid2];
+                        @try { [gt setValue:touchPath forKey:@"_path"]; } @catch (NSException *e) {}
+                        NSSet *gts = [NSSet setWithObject:gt];
+                        UIEvent *gev = [self snEventWithTouches:gts inWindow:win];
+                        @try {
+                            [gt setValue:@(t1) forKey:@"_timestamp"];
+                            [g touchesBegan:gts withEvent:gev];
+                            [gt setValue:@(UITouchPhaseMoved) forKey:@"_phase"];
+                            [gt setValue:@(t1 + 0.02) forKey:@"_timestamp"];
+                            [g touchesMoved:gts withEvent:gev];
+                            [gt setValue:@(UITouchPhaseEnded) forKey:@"_phase"];
+                            [gt setValue:@(t1 + 0.08) forKey:@"_timestamp"];
+                            [g touchesEnded:gts withEvent:gev];
+                        } @catch (NSException *e) { continue; }
+                        NSInteger st = g.state;
+                        SNWriteLog([NSString stringWithFormat:@"Lynx按钮·驱动识别器%@: %@ state=%ld on %@ (%.0f,%.0f)",
+                                    (st == UIGestureRecognizerStateEnded || st == UIGestureRecognizerStateChanged) ? @"成功" : @"未触发",
+                                    gcls, (long)st, NSStringFromClass(a.class), point.x, point.y]);
                     }
                 }
             }
         }
-        SNWriteLog([NSString stringWithFormat:@"Lynx按钮·合成触摸已发(未驱动到Lynx手势): hit=%@ (%.0f,%.0f)",
-                    NSStringFromClass(hit.class), point.x, point.y]);
         return YES;
     } @catch (NSException *ex) {
         SNWriteLog([NSString stringWithFormat:@"Lynx按钮通道异常: %@", ex.reason]);
