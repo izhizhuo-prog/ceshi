@@ -1241,11 +1241,14 @@ static void SNWriteLog(NSString *line) {
         // 真机截图：此页有「企业」和「开启直播」，但「开启直播」不含「开播」二字，
         // 之前 all=YES 三词全中导致永远点不了企业。改为命中「企业」即可，
         // 并排除企业抽屉页(含 TikTok Shop/添加游戏)避免点抽屉标题。
+        // 真机 OCR 常把「企业」拆成单字「企」「业」或整词漏认，故按实测坐标 (0.86,0.55) 直接点，
+        // 不依赖「企业」二字；when 用开播准备页的稳定特征词（翻转/美颜/特效/添加标题/直播目标等），
+        // 只要认出这一页就点企业，排除企业抽屉页与已加商品状态。
         @{ @"name": @"点企业", @"tag": @"enterprise", @"cooldown": @6,
-           @"when": @[@"企业"],
+           @"when": @[@"企业", @"企", @"合作伙伴", @"翻转", @"美颜", @"特效", @"添加标题", @"直播目标", @"LIVE Manager"],
            @"forbidWhen": @[@"TikTok Shop", @"添加游戏"],
            @"forbidFlag": @"goodsAdded",
-           @"tapKeyword": @[@"企业"] },
+           @"tapPoint": [NSValue valueWithCGPoint:CGPointMake(0.86, 0.55)] },
 
         // 7) 「选择直播商品 / 一口价」页：商品卡没序号 1 2 3 4 = 没添加成功 → 点「添加商品」(含重新添加)
         @{ @"name": @"无商品→点添加商品", @"tag": @"choose_add", @"cooldown": @6,
@@ -1296,8 +1299,11 @@ static void SNWriteLog(NSString *line) {
            @"finish": @YES },
 
         // 14) 兜底：页面名字对不上时，找孤立的 X 或 < 点掉（冷却更长，避免乱点）
+        //     排除开播准备页特征词，绝不能把刚进来的开播准备页 X 掉退回主页
         @{ @"name": @"兜底关X或返回", @"tag": @"fallback_close", @"cooldown": @8,
-           @"when": @[], @"closeSymbol": @YES },
+           @"when": @[],
+           @"forbidWhen": @[@"翻转", @"美颜", @"特效", @"添加标题", @"直播目标", @"开启直播", @"LIVE Manager"],
+           @"closeSymbol": @YES },
     ];
 }
 
@@ -1433,8 +1439,9 @@ static void SNWriteLog(NSString *line) {
             SNWriteLog([@"  当前页按钮: " stringByAppendingString:[parts componentsJoinedByString:@" | "]]);
         }
         // 智能寻点兜底：规则没覆盖到的页面，只要认出明确动作词就自动点（低误伤词表）
-        NSArray *smartWords = @[@"全部添加", @"添加商品", @"直播商品集", @"TikTok Shop",
-                                @"开启直播", @"开始直播", @"立即开播", @"完成"];
+        // 注意：不把「开启直播/开始直播/立即开播」放进来——开播必须等商品加好由规则13把关，
+        // 否则商品还没加就会提前点开播（此前日志里就是这个原因反复点空）。
+        NSArray *smartWords = @[@"全部添加", @"添加商品", @"直播商品集", @"TikTok Shop", @"完成"];
         for (NSString *kw in smartWords) {
             CGPoint sp;
             if ([self items:items hitKeyword:@[kw] size:size tapX:0.5 minY:0.10 maxY:0.98 point:&sp]) {
