@@ -102,11 +102,35 @@ static NSArray<NSString *> *SNWords(NSArray<NSString *> *th, NSArray<NSString *>
 
 #pragma mark - 日志
 
+// 内存环形缓冲：最近 250 条日志，供面板「查看日志」实时显示（不依赖电脑/文件 App）
+static NSMutableArray<NSString *> *SNLogRing(void) {
+    static NSMutableArray *ring = nil;
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{ ring = [NSMutableArray arrayWithCapacity:260]; });
+    return ring;
+}
+static NSString *SNRecentLogText(void) {
+    NSMutableArray *ring = SNLogRing();
+    @synchronized (ring) {
+        return [ring componentsJoinedByString:@"\n"];
+    }
+}
+static void SNClearLog(void) {
+    NSMutableArray *ring = SNLogRing();
+    @synchronized (ring) { [ring removeAllObjects]; }
+}
+
 static void SNWriteLog(NSString *line) {
     NSString *ts = [NSDateFormatter localizedStringFromDate:[NSDate date]
                                                 dateStyle:NSDateFormatterShortStyle
                                                 timeStyle:NSDateFormatterMediumStyle];
-    NSString *full = [NSString stringWithFormat:@"[%@] %@\n", ts, line];
+    NSString *full = [NSString stringWithFormat:@"[%@] %@", ts, line];
+    NSMutableArray *ring = SNLogRing();
+    @synchronized (ring) {
+        [ring addObject:full];
+        while (ring.count > 250) [ring removeObjectAtIndex:0];
+    }
+    NSString *fileLine = [full stringByAppendingString:@"\n"];
     NSArray *paths = NSSearchPathForDirectoriesInDomains(NSDocumentDirectory, NSUserDomainMask, YES);
     NSString *doc = paths.firstObject;
     if (doc) {
@@ -117,7 +141,7 @@ static void SNWriteLog(NSString *line) {
             fh = [NSFileHandle fileHandleForWritingAtPath:p];
         }
         [fh seekToEndOfFile];
-        [fh writeData:[full dataUsingEncoding:NSUTF8StringEncoding]];
+        [fh writeData:[fileLine dataUsingEncoding:NSUTF8StringEncoding]];
         [fh closeFile];
     }
     NSLog(@"[SN] %@", line);
@@ -153,6 +177,7 @@ static void SNWriteLog(NSString *line) {
 @property (nonatomic, strong) UILabel  *stepLabel;        // 面板里的执行进度
 @property (nonatomic, strong) UILabel  *diagLabel;        // 诊断：最近 OCR + 最近点击
 @property (nonatomic, copy)   NSString *lastOcrText;      // 诊断：最近识别文字
+@property (nonatomic, copy)   NSString *lastLoggedOcr;    // 日志去重：上次写入日志的识别文字
 @property (nonatomic, copy)   NSString *lastTapInfo;      // 诊断：最近点击详情
 @property (nonatomic, assign) NSInteger loopLeft;          // 剩余循环次数（默认 99，每轮减 1）
 @property (nonatomic, assign) double    nextCloseMin;      // 本轮实际下播总分钟（开播成功时锁定，避免随机漂移）
@@ -171,6 +196,11 @@ static void SNWriteLog(NSString *line) {
 @property (nonatomic, strong) UIButton *saveBtn;           // 「▶ 一键开播」（复用旧属性名）
 @property (nonatomic, strong) UIButton *reenableBtn;       // 熔断后重新启用
 @property (nonatomic, strong) UIButton *testBtn;           // 手动「立即测识别」
+@property (nonatomic, strong) UIButton *logBtn;            // 面板「查看日志」按钮
+@property (nonatomic, strong) UIView   *logPanel;          // 日志查看窗口（可滚动）
+@property (nonatomic, strong) UITextView *logTextView;     // 日志文本
+@property (nonatomic, strong) NSDate  *lastAdaptiveTapTime; // 自适应：上次真实点击时刻（卡住看门狗）
+@property (nonatomic, assign) NSInteger stuckRecoverCount;  // 连续卡住自动退回次数
 + (instancetype)shared;
 - (void)scheduleScan;
 @end
@@ -451,6 +481,17 @@ static void SNWriteLog(NSString *line) {
     [panel addSubview:test];
     self.testBtn = test;
 
+    // 「查看日志」按钮：点开可滚动窗口，实时显示程序每一步做了什么（识别/规则/点击/卡住自愈）
+    UIButton *logBtn = [UIButton buttonWithType:UIButtonTypeCustom];
+    logBtn.backgroundColor = [UIColor colorWithRed:0.99 green:0.93 blue:0.82 alpha:1];
+    logBtn.layer.cornerRadius = 10;
+    [logBtn setTitle:@"查看运行日志（程序做了什么）" forState:UIControlStateNormal];
+    [logBtn setTitleColor:[UIColor colorWithRed:0.62 green:0.38 blue:0.06 alpha:1] forState:UIControlStateNormal];
+    logBtn.titleLabel.font = [UIFont boldSystemFontOfSize:12];
+    [logBtn addTarget:self action:@selector(openLogPanel) forControlEvents:UIControlEventTouchUpInside];
+    [panel addSubview:logBtn];
+    self.logBtn = logBtn;
+
     // 诊断信息：引擎 + 最近一次 OCR 文字 + 最近一次点击，方便真机定位
     UILabel *diag = [[UILabel alloc] init];
     diag.font = [UIFont systemFontOfSize:10];
@@ -473,10 +514,10 @@ static void SNWriteLog(NSString *line) {
     // 小圆图标：右侧靠上
     self.iconBtn.frame = CGRectMake(w - 50, h * 0.22, 36, 36);
 
-    // 面板：居中，宽 w-40，高 540（容纳下播时间/重开等待/循环次数三行 + 按钮 + 诊断）
+    // 面板：居中，宽 w-40，高 580（容纳下播时间/重开等待/循环次数三行 + 按钮 + 诊断 + 日志入口）
     CGFloat pw = w - 40;
-    CGFloat ph = 540;
-    self.panel.frame = CGRectMake(20, (h - ph) * 0.35, pw, ph);
+    CGFloat ph = 580;
+    self.panel.frame = CGRectMake(20, (h - ph) * 0.30, pw, ph);
 
     [self.panel viewWithTag:100].frame = CGRectMake(18, 16, 240, 24);       // 标题
     [self.panel viewWithTag:101].frame = CGRectMake(pw - 48, 12, 32, 32);   // X
@@ -507,8 +548,19 @@ static void SNWriteLog(NSString *line) {
     self.saveBtn.frame = CGRectMake(16, 340, pw - 32, 48);    // ▶ 一键开播
     self.reenableBtn.frame = CGRectMake(16, 340, pw - 32, 48);
     self.testBtn.frame = CGRectMake(16, 396, pw - 32, 34);
-    self.stepLabel.frame = CGRectMake(16, 436, pw - 32, 20);
-    self.diagLabel.frame = CGRectMake(16, 460, pw - 32, 68);
+    self.logBtn.frame = CGRectMake(16, 436, pw - 32, 34);
+    self.stepLabel.frame = CGRectMake(16, 476, pw - 32, 20);
+    self.diagLabel.frame = CGRectMake(16, 500, pw - 32, 68);
+
+    // 日志窗口：占屏中央大部分，可上下滚动，带「刷新 / 清空 / 关闭」
+    CGFloat lw = w - 30;
+    CGFloat lh = h * 0.72;
+    self.logPanel.frame = CGRectMake(15, (h - lh) * 0.5, lw, lh);
+    [self.logPanel viewWithTag:201].frame = CGRectMake(16, 12, lw - 110, 28);      // 标题
+    [self.logPanel viewWithTag:202].frame = CGRectMake(lw - 44, 10, 32, 32);       // 关闭 X
+    self.logTextView.frame = CGRectMake(12, 48, lw - 24, lh - 100);
+    [self.logPanel viewWithTag:203].frame = CGRectMake(12, lh - 44, (lw - 32) * 0.5, 34); // 刷新
+    [self.logPanel viewWithTag:204].frame = CGRectMake(20 + (lw - 32) * 0.5, lh - 44, (lw - 32) * 0.5, 34); // 清空
 }
 
 - (void)ensureOverlay {
@@ -520,6 +572,9 @@ static void SNWriteLog(NSString *line) {
     if (!self.iconBtn || self.iconBtn.superview != base) {
         [self.iconBtn removeFromSuperview];
         [self.panel removeFromSuperview];
+        [self.logPanel removeFromSuperview];
+        self.logPanel = nil;
+        self.logTextView = nil;
         [self buildOverlayUIInWindow:base];
         self.hostWindow = base;
         [self layoutOverlayUI];
@@ -527,6 +582,106 @@ static void SNWriteLog(NSString *line) {
     // 每次都把小图标和面板提到最前，避免被 TikTok 后续视图盖住
     [base bringSubviewToFront:self.iconBtn];
     [base bringSubviewToFront:self.panel];
+    if (self.logPanel && !self.logPanel.hidden) [base bringSubviewToFront:self.logPanel];
+}
+
+// 日志查看窗口：只在实际点「查看日志」时才构建，平时不占资源
+- (void)ensureLogPanelInWindow:(UIWindow *)win {
+    if (self.logPanel && self.logPanel.superview == win) return;
+    UIView *lp = [[UIView alloc] init];
+    lp.backgroundColor = [UIColor colorWithRed:0.99 green:0.99 blue:1.0 alpha:1];
+    lp.layer.cornerRadius = 16;
+    lp.layer.shadowColor = [UIColor blackColor].CGColor;
+    lp.layer.shadowOpacity = 0.35;
+    lp.layer.shadowRadius = 16;
+    lp.layer.shadowOffset = CGSizeMake(0, 6);
+    lp.hidden = YES;
+    [win addSubview:lp];
+    self.logPanel = lp;
+
+    UILabel *lt = [[UILabel alloc] init];
+    lt.tag = 201;
+    lt.text = @"运行日志（程序做了什么）";
+    lt.font = [UIFont boldSystemFontOfSize:14];
+    lt.textColor = [UIColor colorWithRed:0.22 green:0.25 blue:0.30 alpha:1];
+    [lp addSubview:lt];
+
+    UIButton *lx = [UIButton buttonWithType:UIButtonTypeCustom];
+    lx.tag = 202;
+    lx.backgroundColor = [UIColor colorWithRed:1 green:0.38 blue:0.36 alpha:0.14];
+    lx.layer.cornerRadius = 15;
+    [lx setTitle:@"×" forState:UIControlStateNormal];
+    [lx setTitleColor:[UIColor colorWithRed:0.93 green:0.25 blue:0.25 alpha:1] forState:UIControlStateNormal];
+    lx.titleLabel.font = [UIFont boldSystemFontOfSize:22];
+    [lx addTarget:self action:@selector(closeLogPanel) forControlEvents:UIControlEventTouchUpInside];
+    [lp addSubview:lx];
+
+    UITextView *tv = [[UITextView alloc] init];
+    tv.editable = NO;
+    tv.selectable = YES;
+    tv.font = [UIFont systemFontOfSize:10];
+    tv.textColor = [UIColor colorWithRed:0.15 green:0.18 blue:0.22 alpha:1];
+    tv.backgroundColor = [UIColor colorWithRed:0.96 green:0.97 blue:0.99 alpha:1];
+    tv.layer.cornerRadius = 8;
+    tv.textContainerInset = UIEdgeInsetsMake(6, 6, 6, 6);
+    [lp addSubview:tv];
+    self.logTextView = tv;
+
+    UIButton *refresh = [UIButton buttonWithType:UIButtonTypeCustom];
+    refresh.tag = 203;
+    refresh.backgroundColor = [UIColor colorWithRed:0.86 green:0.91 blue:0.99 alpha:1];
+    refresh.layer.cornerRadius = 9;
+    [refresh setTitle:@"刷新" forState:UIControlStateNormal];
+    [refresh setTitleColor:[UIColor colorWithRed:0.16 green:0.36 blue:0.72 alpha:1] forState:UIControlStateNormal];
+    refresh.titleLabel.font = [UIFont boldSystemFontOfSize:12];
+    [refresh addTarget:self action:@selector(refreshLogPanel) forControlEvents:UIControlEventTouchUpInside];
+    [lp addSubview:refresh];
+
+    UIButton *clear = [UIButton buttonWithType:UIButtonTypeCustom];
+    clear.tag = 204;
+    clear.backgroundColor = [UIColor colorWithRed:0.99 green:0.90 blue:0.88 alpha:1];
+    clear.layer.cornerRadius = 9;
+    [clear setTitle:@"清空日志" forState:UIControlStateNormal];
+    [clear setTitleColor:[UIColor colorWithRed:0.72 green:0.22 blue:0.22 alpha:1] forState:UIControlStateNormal];
+    clear.titleLabel.font = [UIFont boldSystemFontOfSize:12];
+    [clear addTarget:self action:@selector(clearLogPanel) forControlEvents:UIControlEventTouchUpInside];
+    [lp addSubview:clear];
+}
+
+- (void)openLogPanel {
+    [self dismissKeyboard];
+    UIWindow *win = [self baseWindow];
+    if (!win) return;
+    [self ensureLogPanelInWindow:win];
+    [self layoutOverlayUI];
+    [self refreshLogPanel];
+    self.logPanel.hidden = NO;
+    self.panel.hidden = YES;
+    self.iconBtn.hidden = YES;
+    [win bringSubviewToFront:self.logPanel];
+}
+
+- (void)closeLogPanel {
+    self.logPanel.hidden = YES;
+    self.panel.hidden = NO;
+    self.iconBtn.hidden = NO;
+    UIWindow *win = [self baseWindow];
+    if (win) [win bringSubviewToFront:self.panel];
+}
+
+- (void)refreshLogPanel {
+    NSString *txt = SNRecentLogText();
+    self.logTextView.text = txt.length ? txt : @"(暂无日志)";
+    // 滚到底部看最新
+    if (self.logTextView.text.length > 0) {
+        NSRange bottom = NSMakeRange(self.logTextView.text.length - 1, 1);
+        [self.logTextView scrollRangeToVisible:bottom];
+    }
+}
+
+- (void)clearLogPanel {
+    SNClearLog();
+    [self refreshLogPanel];
 }
 
 // 统一用总秒数向下拆分，避免出现「1分59秒」这种 59.9 秒却显示 119 秒的错误
@@ -874,6 +1029,23 @@ static void SNWriteLog(NSString *line) {
                         text:(NSString *)joined
                         size:(CGSize)size {
     NSDate *now = [NSDate date];
+    // 卡住自愈看门狗：自适应开播中若超过 20 秒没有任何真实点击进展
+    // （例如卡在相机页、OCR 既认不出「直播」也认不出 X），自动点左上 X 退回、
+    // 清空规则冷却与状态标记，重走流程，绝不让程序一直卡着没动作。
+    if (!self.lastAdaptiveTapTime) self.lastAdaptiveTapTime = now;
+    if ([now timeIntervalSinceDate:self.lastAdaptiveTapTime] > 20.0) {
+        self.stuckRecoverCount += 1;
+        CGPoint ep = CGPointMake(kSNPointCloseX.x * size.width, kSNPointCloseX.y * size.height);
+        [self tapAtPoint:ep];
+        [self markTap];
+        self.lastAdaptiveTapTime = now;
+        self.ruleLastRun = [NSMutableDictionary dictionary];
+        self.adaptiveFlags = [NSMutableSet set];
+        SNWriteLog([NSString stringWithFormat:@"【卡住自愈 #%ld】超过20秒无点击进展，点左上X退回(%.0f,%.0f)重走；识别:%@",
+                    (long)self.stuckRecoverCount, ep.x, ep.y, joined]);
+        [self refreshPanelInfo];
+        return;
+    }
     BOOL hasSerial = [self hasProductSerial:items];   // 商品卡有没有序号 1 2 3 4（是否添加成功）
     for (NSDictionary *r in [self adaptiveRules]) {
         NSArray *when = r[@"when"];
@@ -927,6 +1099,8 @@ static void SNWriteLog(NSString *line) {
 
         [self tapAtPoint:p];
         [self markTap];
+        self.lastAdaptiveTapTime = now;   // 有真实点击，重置看门狗计时
+        self.stuckRecoverCount = 0;
         self.ruleLastRun[tag] = now;
         self.lastRuleTag = r[@"name"];
         if (r[@"flagSet"])   [self.adaptiveFlags addObject:r[@"flagSet"]];
@@ -935,6 +1109,12 @@ static void SNWriteLog(NSString *line) {
         [self updateOverlayWithText:nil];
         if ([r[@"finish"] boolValue]) [self chainDone];
         return;   // 一轮只做一个动作，等页面切换后再判断
+    }
+    // 走到这里 = 本轮所有规则都没命中/被冷却，什么都没做。
+    // 节流：距上次真实点击超过 6 秒才写一条，避免刷屏，让用户看到「卡在哪、认到什么」。
+    if (self.lastAdaptiveTapTime &&
+        [now timeIntervalSinceDate:self.lastAdaptiveTapTime] > 6.0) {
+        SNWriteLog([@"自适应：连续无动作（等待/冷却/未匹配）｜识别:" stringByAppendingString:joined]);
     }
 }
 
@@ -945,6 +1125,7 @@ static void SNWriteLog(NSString *line) {
     self.ruleLastRun = [NSMutableDictionary dictionary];
     self.lastRuleTag = @"等待识别页面";
     self.stepEnterTime = [NSDate date];
+    self.lastAdaptiveTapTime = [NSDate date];   // 看门狗从此刻起算
     SNWriteLog(@"一键开播：启动自适应开播（按屏幕文字自动加产品并开播）");
 }
 
@@ -1319,11 +1500,14 @@ static void SNWriteLog(NSString *line) {
     NSArray *exclude = @[@"开播", @"开启", @"开始", @"商品", @"竞拍", @"拍卖",
                          @"总结", @"优惠", @"添加", @"回放", @"结束", @"记录", @"预告"];
     BOOL onShootPage = NO;
+    BOOL shootMarker = NO;   // 拍摄页独有特征（相机/创作/添加音乐），即使漏认「直播」也能识别
     NSDictionary *shortBest = nil;
     NSUInteger shortLen = NSUIntegerMax;
     for (NSDictionary *item in items) {
         NSString *t = [item[@"text"] stringByTrimmingCharactersInSet:
                        [NSCharacterSet whitespaceAndNewlineCharacterSet]];
+        if ([t isEqualToString:@"相机"] || [t isEqualToString:@"创作"] ||
+            [t containsString:@"添加音乐"]) shootMarker = YES;
         if (![t containsString:@"直播"]) continue;
         BOOL bad = NO;
         for (NSString *e in exclude) { if ([t containsString:e]) { bad = YES; break; } }
@@ -1340,7 +1524,8 @@ static void SNWriteLog(NSString *line) {
             shortBest = item;
         }
     }
-    if (!onShootPage) return NO;
+    // 规则 4 的 forbidWhen 已排除开播准备页，故认出拍摄页特征即判定在拍摄页
+    if (!onShootPage && !shootMarker) return NO;
     if (shortBest) {
         CGRect norm = [shortBest[@"box"] CGRectValue];
         CGFloat cx = norm.origin.x + norm.size.width * 0.5;
@@ -1485,7 +1670,11 @@ static void SNWriteLog(NSString *line) {
                         for (NSDictionary *i in clean) [texts addObject:i[@"text"]];
                         NSString *joined = texts.count ? [texts componentsJoinedByString:@" | "] : @"(无文字)";
                         weakSelf.lastOcrText = joined;
-                        SNWriteLog([@"识别: " stringByAppendingString:joined]);
+                        // 识别文字去重：同一屏连续识别不重复刷日志，避免冲掉关键点击/自愈记录
+                        if (![joined isEqualToString:weakSelf.lastLoggedOcr]) {
+                            weakSelf.lastLoggedOcr = joined;
+                            SNWriteLog([@"识别: " stringByAppendingString:joined]);
+                        }
                         [weakSelf handleItems:clean text:joined size:imgSize];
                         [weakSelf updateOverlayWithText:joined];
                         weakSelf.scanning = NO;
