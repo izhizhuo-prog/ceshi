@@ -1,7 +1,10 @@
 #import <UIKit/UIKit.h>
 #import <Vision/Vision.h>
 #import <objc/runtime.h>
+#import <objc/message.h>
 #import <mach-o/dyld.h>
+#import <mach/mach_time.h>
+#import <dlfcn.h>
 
 // 统计进程内加载了几份 simnote dylib（重复注入会导致多个旧版引擎同时抢着点，改新版不生效）
 static NSInteger SNSimnoteDylibCount(void) {
@@ -16,6 +19,116 @@ static NSInteger SNSimnoteDylibCount(void) {
 
 // 标记程序自己合成的 UITouch（触摸透视模式下跳过，只记录用户真实手指的触摸）
 static char kSNSyntheticKey = 0;
+
+// ============================================================
+//  v1223 底层真实触摸注入（IOHIDEvent → 让 iOS 系统自己生成真实 UITouch）
+//
+//  背景：v1222 及以前的合成 UITouch 在 UIKit 层能被识别器看到（state=3），
+//  但到不了 TikTok Lynx 自研引擎 C++ 元素命中/点击派发层（圆圈/全部添加都不吃）。
+//  根本区别：现在是构造系统级 IOHIDEvent（digitizer），经
+//  BKSHIDEventSetDigitizerInfo + -[UIApplication _enqueueHIDEvent:] 交给系统，
+//  由 iOS 自己转换成完整合法的 UITouch（带 _hidEvent / senderID / path 等私有字段），
+//  再走完整响应链，Lynx 底层拿到的就是"真手指"级别的触摸。
+//  所有私有符号用 dlsym 动态获取：零头文件依赖、不链接私有符号、零编译风险。
+//  参考：TouchSimulator-iOS14、Lessica/UIKit Touch Synthesis（真机验证实现）。
+// ============================================================
+typedef struct __IOHIDEvent * SNHIDEventRef;
+
+// IOHIDFloat 在 ARM64(LP64) 为 double == CGFloat；Boolean 为 1 字节(unsigned char)
+typedef SNHIDEventRef (*SNHIDCreateDigitizerEventFn)(CFAllocatorRef, uint64_t, uint32_t, uint32_t, uint32_t,
+                                                    uint32_t, uint32_t, CGFloat, CGFloat, CGFloat,
+                                                    CGFloat, CGFloat, unsigned char, unsigned char, uint32_t);
+typedef SNHIDEventRef (*SNHIDCreateDigitizerFingerEventFn)(CFAllocatorRef, uint64_t, uint32_t, uint32_t, uint32_t,
+                                                          CGFloat, CGFloat, CGFloat, CGFloat, CGFloat,
+                                                          unsigned char, unsigned char, uint32_t);
+typedef void (*SNHIDAppendEventFn)(SNHIDEventRef, SNHIDEventRef);
+typedef void (*SNHIDSetIntegerValueFn)(SNHIDEventRef, uint32_t, int);
+typedef void (*SNHIDSetFloatValueFn)(SNHIDEventRef, uint32_t, CGFloat);
+typedef void (*SNBKSHIDEventSetDigitizerInfoFn)(SNHIDEventRef, uint32_t, unsigned char, unsigned char,
+                                                CFStringRef, CFTimeInterval, float);
+
+#define SN_HID_MASK_RANGE    (1u << 0)
+#define SN_HID_MASK_TOUCH    (1u << 1)
+#define SN_HID_MASK_POSITION (1u << 2)
+#define SN_HID_MASK_CANCEL   (1u << 7)
+
+#define SN_HID_FIELD_X                      0xB0000u
+#define SN_HID_FIELD_Y                      0xB0001u
+#define SN_HID_FIELD_MAJOR_RADIUS           0xB0014u
+#define SN_HID_FIELD_MINOR_RADIUS           0xB0015u
+#define SN_HID_FIELD_IS_DISPLAY_INTEGRATED  0xB0019u
+
+static SNHIDCreateDigitizerEventFn       snHIDCreateDigitizerEvent = NULL;
+static SNHIDCreateDigitizerFingerEventFn snHIDCreateDigitizerFingerEvent = NULL;
+static SNHIDAppendEventFn                snHIDAppendEvent = NULL;
+static SNHIDSetIntegerValueFn            snHIDSetIntegerValue = NULL;
+static SNHIDSetFloatValueFn              snHIDSetFloatValue = NULL;
+static SNBKSHIDEventSetDigitizerInfoFn   snBKSHIDEventSetDigitizerInfo = NULL;
+static BOOL snHIDSymbolReady = NO;
+static SEL snHIDEnqueueSel = NULL;
+static uint32_t snHIDCallbackID = 0;
+static NSInteger snHIDTapCount = 0;
+
+static BOOL SNInitHIDSymbols(void) {
+    if (snHIDSymbolReady) return YES;
+    void *io = dlopen("/System/Library/Frameworks/IOKit.framework/IOKit", RTLD_NOW);
+    void *bb = dlopen("/System/Library/PrivateFrameworks/BackBoardServices.framework/BackBoardServices", RTLD_NOW);
+    if (!io || !bb) return NO;
+    snHIDCreateDigitizerEvent       = (SNHIDCreateDigitizerEventFn)dlsym(io, "IOHIDEventCreateDigitizerEvent");
+    snHIDCreateDigitizerFingerEvent = (SNHIDCreateDigitizerFingerEventFn)dlsym(io, "IOHIDEventCreateDigitizerFingerEvent");
+    snHIDAppendEvent                = (SNHIDAppendEventFn)dlsym(io, "IOHIDEventAppendEvent");
+    snHIDSetIntegerValue            = (SNHIDSetIntegerValueFn)dlsym(io, "IOHIDEventSetIntegerValue");
+    snHIDSetFloatValue              = (SNHIDSetFloatValueFn)dlsym(io, "IOHIDEventSetFloatValue");
+    snBKSHIDEventSetDigitizerInfo   = (SNBKSHIDEventSetDigitizerInfoFn)dlsym(bb, "BKSHIDEventSetDigitizerInfo");
+    // 不同 iOS 版本私有入队选择器可能是 _enqueueHIDEvent: 或 _sendHIDEvent:，自动探测
+    SEL enq = NSSelectorFromString(@"_enqueueHIDEvent:");
+    if (![UIApplication respondsToSelector:enq]) enq = NSSelectorFromString(@"_sendHIDEvent:");
+    if (![UIApplication respondsToSelector:enq]) enq = NULL;
+    snHIDEnqueueSel = enq;
+    snHIDSymbolReady = snHIDCreateDigitizerEvent && snHIDCreateDigitizerFingerEvent &&
+                       snHIDAppendEvent && snHIDSetIntegerValue && snHIDSetFloatValue &&
+                       snBKSHIDEventSetDigitizerInfo && snHIDEnqueueSel != NULL;
+    return snHIDSymbolReady;
+}
+
+// 构造一帧 digitizer 事件：isDown=YES 按下(Began)，NO 抬起(Ended)
+static SNHIDEventRef SNCreateHIDDigitizerEvent(CGPoint pt, BOOL isDown) {
+    uint64_t ts = mach_absolute_time();
+    uint32_t parentMask = SN_HID_MASK_TOUCH;
+    uint32_t fingerMask = SN_HID_MASK_TOUCH | SN_HID_MASK_RANGE;
+    unsigned char isRange = isDown ? 1 : 0;
+    unsigned char isTouch = isDown ? 1 : 0;
+    // parent: transducer=finger(2), index=0, identity=0, buttonMask=0
+    SNHIDEventRef parent = snHIDCreateDigitizerEvent(
+        kCFAllocatorDefault, ts, 2, 0, 0, parentMask, 0,
+        0, 0, 0, 0, 0, 0, isTouch, 0);
+    if (!parent) return NULL;
+    snHIDSetIntegerValue(parent, SN_HID_FIELD_IS_DISPLAY_INTEGRATED, 1);
+    // child finger: identifier 每帧递增（避免被当成同一根手指的重复事件），fingerIndex=2
+    uint32_t cid = ++snHIDCallbackID;
+    SNHIDEventRef child = snHIDCreateDigitizerFingerEvent(
+        kCFAllocatorDefault, ts, cid, 2, fingerMask,
+        pt.x, pt.y, 0, 0, 0, isRange, isTouch, 0);
+    if (!child) { CFRelease(parent); return NULL; }
+    snHIDSetFloatValue(child, SN_HID_FIELD_MAJOR_RADIUS, 0.04f);
+    snHIDSetFloatValue(child, SN_HID_FIELD_MINOR_RADIUS, 0.04f);
+    snHIDAppendEvent(parent, child);
+    CFRelease(child);
+    return parent;
+}
+
+static BOOL SNPostHIDDigitizerEvent(SNHIDEventRef ev, UIWindow *win) {
+    if (!ev || !win) return NO;
+    uint32_t ctx = 0;
+    @try {
+        id cid = [win valueForKey:@"_contextId"];
+        if ([cid respondsToSelector:@selector(unsignedIntValue)]) ctx = (uint32_t)[cid unsignedIntValue];
+    } @catch (NSException *e) {}
+    snBKSHIDEventSetDigitizerInfo(ev, ctx, 0, 0, NULL, 0, 0);
+    if (!snHIDEnqueueSel) return NO;
+    ((void (*)(id, SEL, void *))objc_msgSend)([UIApplication sharedApplication], snHIDEnqueueSel, (void *)ev);
+    return YES;
+}
 
 // 点击策略轮换顺序：sendEvent(0) → 手势target直调(3) → 直接touches(1) → Moved+sendEvent(2)
 // TikTok 底部「直播」这类自定义 UIView 最吃「手势target直调」，故放在第 2 顺位尽快尝试。
@@ -295,6 +408,7 @@ static void SNWriteLog(NSString *line) {
 - (BOOL)snTapLynxAtPoint:(CGPoint)point inWindow:(UIWindow *)win hit:(UIView *)hit;
 - (BOOL)snTapSetDotAtPoint:(CGPoint)point inWindow:(UIWindow *)win driveLynx:(BOOL)driveLynx;
 - (void)captureRealTouchTemplate:(UITouch *)t;
+- (BOOL)snRealHIDTapAtPoint:(CGPoint)point inWindow:(UIWindow *)win;
 - (BOOL)isLiveRoomScreen:(NSString *)joined;
 - (void)enterLiveSessionWithReason:(NSString *)reason;
 - (void)toggleTouchSpyMode;
@@ -342,8 +456,12 @@ static void SNWriteLog(NSString *line) {
                                                  target:self selector:@selector(scanOnce)
                                                userInfo:nil repeats:YES];
     NSInteger dylibCnt = SNSimnoteDylibCount();
-    SNWriteLog([NSString stringWithFormat:@"【v1222 新版·圆圈坐标再校准+辅助激活+重复注入自检】启动：默认 %.0f 分钟后下播、下播后 1~5 分随机循环开播、共 %ld 次，点「一键开播」开始%@",
+    BOOL hidOK = SNInitHIDSymbols();
+    SNWriteLog([NSString stringWithFormat:@"【v1223 新版·底层IOHIDEvent真实触摸注入】启动：默认 %.0f 分钟后下播、下播后 1~5 分随机循环开播、共 %ld 次，点「一键开播」开始%@",
                 [self defaultCloseTotalMin], (long)self.loopLeft, self.fused ? @"（当前已熔断）" : @""]);
+    SNWriteLog(hidOK
+        ? @"【HID真实触摸通道就绪】点击改用系统级 IOHIDEvent，iOS 自行生成真实 UITouch，可过 Lynx 底层校验；每步点击会打「HID真实触摸已发」"
+        : @"⚠️【HID真实触摸通道不可用】私有符号未取到，自动降级为旧版合成触摸；如圆圈仍选不中请先确认系统版本兼容性");
     if (dylibCnt > 1) {
         SNWriteLog([NSString stringWithFormat:@"⚠️【重复注入警告】检测到进程内加载了 %ld 份 simnote dylib！旧版会抢着点击导致新版改动全部无效，请到 TrollFools 把 TikTok 里所有 simnote 注入全部移除，只重新注入这 1 份最新版，再彻底杀掉 TikTok 后台重开",
                     (long)dylibCnt]);
@@ -401,7 +519,7 @@ static void SNWriteLog(NSString *line) {
     // 左上角标题（带版本号水印，方便肉眼确认装的是不是最新版）
     UILabel *title = [[UILabel alloc] init];
     title.tag = 100;
-    title.text = @"一键开播 · 定时下播  v1222";
+    title.text = @"一键开播 · 定时下播  v1223";
     title.font = [UIFont boldSystemFontOfSize:14];
     title.textColor = [UIColor colorWithRed:0.35 green:0.38 blue:0.44 alpha:1];
     [panel addSubview:title];
@@ -1198,8 +1316,8 @@ static void SNWriteLog(NSString *line) {
     // 用户不用发日志、看一眼右上角就能确认是否只剩 1 份新版在运行。
     NSInteger dc = SNSimnoteDylibCount();
     NSString *prefix = dc > 1
-        ? [NSString stringWithFormat:@"⚠%ld份 v1222 ", (long)dc]
-        : @"v1222 ";
+        ? [NSString stringWithFormat:@"⚠%ld份 v1223 ", (long)dc]
+        : @"v1223 ";
     NSString *txt = [prefix stringByAppendingString:[self miniStatusText]];
     if (![txt isEqualToString:[self.iconBtn titleForState:UIControlStateNormal]]) {
         [self.iconBtn setTitle:txt forState:UIControlStateNormal];
@@ -2731,6 +2849,28 @@ static void SNWriteLog(NSString *line) {
     }
 }
 
+// v1223 核心：底层真实触摸注入。构造 IOHIDEvent 按下帧 → 0.06s 后抬起帧，
+// 交给 iOS 系统转成完整真实 UITouch，走完整响应链（含 Lynx 自研引擎底层）。
+- (BOOL)snRealHIDTapAtPoint:(CGPoint)point inWindow:(UIWindow *)win {
+    if (!SNInitHIDSymbols()) return NO;
+    SNHIDEventRef down = SNCreateHIDDigitizerEvent(point, YES);
+    if (!down) return NO;
+    BOOL ok = SNPostHIDDigitizerEvent(down, win);
+    CFRelease(down);
+    if (!ok) return NO;
+    snHIDTapCount++;
+    CGPoint upPoint = point;
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.06 * NSEC_PER_SEC)),
+                   dispatch_get_main_queue(), ^{
+        SNHIDEventRef up = SNCreateHIDDigitizerEvent(upPoint, NO);
+        if (up) {
+            SNPostHIDDigitizerEvent(up, win);
+            CFRelease(up);
+        }
+    });
+    return YES;
+}
+
 - (UITouch *)snTouchAt:(CGPoint)point
               inWindow:(UIWindow *)win
                   view:(UIView *)hit
@@ -3393,6 +3533,23 @@ static void SNWriteLog(NSString *line) {
     CGFloat ia = self.iconBtn.alpha, pa = self.panel.alpha, la = self.logPanel.alpha;
     self.iconBtn.hidden = YES; self.panel.hidden = YES; self.logPanel.hidden = YES;
     self.iconBtn.alpha = 0; self.panel.alpha = 0; self.logPanel.alpha = 0;
+
+    // v1223 主通道：底层 IOHIDEvent 真实触摸注入（让 iOS 系统自己生成完整 UITouch，
+    // 才能过 TikTok Lynx 自研引擎底层校验）。仅当符号不可用/构造失败才降级到旧合成引擎。
+    if (SNInitHIDSymbols() && [self snRealHIDTapAtPoint:point inWindow:win]) {
+        CGSize ws = win.bounds.size;
+        SNWriteLog([NSString stringWithFormat:@"【HID真实触摸已发 #%ld】(%.0f,%.0f) 归一化(%.3f,%.3f) → 系统生成真实UITouch",
+                    (long)snHIDTapCount, point.x, point.y,
+                    ws.width > 0 ? point.x / ws.width : 0,
+                    ws.height > 0 ? point.y / ws.height : 0]);
+        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.18 * NSEC_PER_SEC)),
+                       dispatch_get_main_queue(), ^{
+            self.iconBtn.hidden = ih; self.panel.hidden = ph; self.logPanel.hidden = lh;
+            self.iconBtn.alpha = ia; self.panel.alpha = pa; self.logPanel.alpha = la;
+        });
+        return;
+    }
+
     @try {
     UIView *hit = [win hitTest:point withEvent:nil];
     CGSize ws = win.bounds.size;
