@@ -314,7 +314,7 @@ static void SNWriteLog(NSString *line) {
     self.timer = [NSTimer scheduledTimerWithTimeInterval:kSNHeartbeat
                                                  target:self selector:@selector(scanOnce)
                                                userInfo:nil repeats:YES];
-    SNWriteLog([NSString stringWithFormat:@"【v1132 新版】启动：默认 %.0f 分钟后下播、下播后 1~5 分随机循环开播、共 %ld 次，点「一键开播」开始%@",
+    SNWriteLog([NSString stringWithFormat:@"【v1155 新版·驱动识别器】启动：默认 %.0f 分钟后下播、下播后 1~5 分随机循环开播、共 %ld 次，点「一键开播」开始%@",
                 [self defaultCloseTotalMin], (long)self.loopLeft, self.fused ? @"（当前已熔断）" : @""]);
 }
 
@@ -367,7 +367,7 @@ static void SNWriteLog(NSString *line) {
     // 左上角标题（带版本号水印，方便肉眼确认装的是不是最新版）
     UILabel *title = [[UILabel alloc] init];
     title.tag = 100;
-    title.text = @"一键开播 · 定时下播  v1132";
+    title.text = @"一键开播 · 定时下播  v1155";
     title.font = [UIFont boldSystemFontOfSize:14];
     title.textColor = [UIColor colorWithRed:0.35 green:0.38 blue:0.44 alpha:1];
     [panel addSubview:title];
@@ -2753,7 +2753,49 @@ static void SNWriteLog(NSString *line) {
         gView = gView.superview;
         gDepth++;
     }
-    // 4) 前 3 路都没触发：找命中链上真正重写 touches 的 view 补发一次直接触摸
+    // 3.5) 直接驱动手势识别器：喂同一套 Began→Ended 触摸给识别器本身，让它走完
+    //      自己的状态机并自动触发内部 target——不依赖 _targets 能否挖到。
+    //      LynxTouchHandler 等自研识别器私有结构挖不到 target，只有这条路能通。
+    //      1153 日志决定性证据：「添加商品」命中链 L6 HybridLynxView 挂
+    //      LynxTouchHandler(开)+UILongPress(开)+UITap(开)，而「手势直调」从未执行过。
+    if (!fired) {
+        UIView *dView = hit;
+        int dDepth = 0;
+        while (dView && dDepth < 8 && !fired) {
+            for (UIGestureRecognizer *g in dView.gestureRecognizers) {
+                if (!g.enabled) continue;
+                if (g.state == UIGestureRecognizerStateBegan ||
+                    g.state == UIGestureRecognizerStateChanged) continue;
+                NSInteger tid = (NSInteger)(arc4random_uniform(100000) + 1);
+                double t0 = NSProcessInfo.processInfo.systemUptime;
+                UITouch *gt = [self snTouchAt:point inWindow:win view:hit
+                                        phase:UITouchPhaseBegan identifier:tid];
+                NSSet *gts = [NSSet setWithObject:gt];
+                UIEvent *gev = [self snEventWithTouches:gts inWindow:win];
+                @try { [gt setValue:@(t0) forKey:@"_timestamp"]; } @catch (NSException *e) {}
+                @try {
+                    [g touchesBegan:gts withEvent:gev];
+                    [gt setValue:@(UITouchPhaseEnded) forKey:@"_phase"];
+                    [gt setValue:@(t0 + 0.06) forKey:@"_timestamp"];
+                    [g touchesEnded:gts withEvent:gev];
+                } @catch (NSException *e) {
+                    continue;
+                }
+                NSInteger st = g.state;
+                if (st == UIGestureRecognizerStateEnded || st == UIGestureRecognizerStateChanged) {
+                    fired = YES;
+                    SNWriteLog([NSString stringWithFormat:@"通用点击·驱动识别器成功: %@ state=%ld on %@",
+                                NSStringFromClass(g.class), (long)st, NSStringFromClass(dView.class)]);
+                } else {
+                    SNWriteLog([NSString stringWithFormat:@"驱动识别器未触发: %@ state=%ld on %@",
+                                NSStringFromClass(g.class), (long)st, NSStringFromClass(dView.class)]);
+                }
+            }
+            dView = dView.superview;
+            dDepth++;
+        }
+    }
+    // 4) 前 3.5 路都没触发：找命中链上真正重写 touches 的 view 补发一次直接触摸
     if (!fired) {
         UITouch *touch = [self snTouchAt:point inWindow:win view:hit
                                    phase:UITouchPhaseBegan identifier:(NSInteger)(arc4random_uniform(100000) + 1)];
@@ -2923,6 +2965,44 @@ static void SNWriteLog(NSString *line) {
                 if (fired) {
                     SNWriteLog([NSString stringWithFormat:@"手势target点击(策略3): %@",
                                 NSStringFromClass(target.class)]);
+                    return;
+                }
+                // target 挖不到（如 LynxTouchHandler）：直接驱动识别器本身
+                BOOL drove = NO;
+                for (UIGestureRecognizer *g in target.gestureRecognizers) {
+                    if (!g.enabled) continue;
+                    if (g.state == UIGestureRecognizerStateBegan ||
+                        g.state == UIGestureRecognizerStateChanged) continue;
+                    NSInteger tid2 = (NSInteger)(arc4random_uniform(100000) + 1);
+                    double t0 = NSProcessInfo.processInfo.systemUptime;
+                    UITouch *gt = [self snTouchAt:point inWindow:win view:hit
+                                            phase:UITouchPhaseBegan identifier:tid2];
+                    NSSet *gts = [NSSet setWithObject:gt];
+                    UIEvent *gev = [self snEventWithTouches:gts inWindow:win];
+                    @try {
+                        [gt setValue:@(t0) forKey:@"_timestamp"];
+                        [g touchesBegan:gts withEvent:gev];
+                        [gt setValue:@(UITouchPhaseEnded) forKey:@"_phase"];
+                        [gt setValue:@(t0 + 0.06) forKey:@"_timestamp"];
+                        [g touchesEnded:gts withEvent:gev];
+                    } @catch (NSException *e) { continue; }
+                    NSInteger st = g.state;
+                    if (st == UIGestureRecognizerStateEnded || st == UIGestureRecognizerStateChanged) {
+                        SNWriteLog([NSString stringWithFormat:@"驱动识别器成功(策略3): %@ on %@",
+                                    NSStringFromClass(g.class), NSStringFromClass(target.class)]);
+                        return;
+                    }
+                    drove = YES;
+                }
+                if (drove) {
+                    SNWriteLog([NSString stringWithFormat:@"驱动识别器未触发(策略3), 补sendEvent: %@",
+                                NSStringFromClass(hit.class)]);
+                    UITouch *touch = [self snTouchAt:point inWindow:win view:hit
+                                               phase:UITouchPhaseBegan identifier:tid];
+                    UIEvent *event = [self snEventWithTouches:[NSSet setWithObject:touch] inWindow:win];
+                    [[UIApplication sharedApplication] sendEvent:event];
+                    [touch setValue:@(UITouchPhaseEnded) forKey:@"_phase"];
+                    [[UIApplication sharedApplication] sendEvent:event];
                     return;
                 }
                 target = target.superview;
