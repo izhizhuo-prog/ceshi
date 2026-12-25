@@ -790,10 +790,13 @@ static void SNWriteLog(NSString *line) {
            @"tapPoint": pPlus },
 
         // 4) 拍摄页「相机 创作 直播」→ 点底部「直播」标签
+        // 真机视频实测：底部「相机」约 x0.55、「创作」约 x0.71、「直播」约 x0.87。
+        // 之前两处坑：① 兜底点 0.66 点在「创作」上；② 用 tapKeyword 认「直播」时，
+        // 若 OCR 把「相机 创作 直播」识别成一整行，点框中心仍落在「创作」上，卡在拍摄页。
+        // 拍摄页底部三个标签位置固定，认出「相机+创作」即直接用实测坐标点「直播」最稳。
         @{ @"name": @"拍摄页点直播", @"tag": @"shoot_live", @"cooldown": @6,
-           @"when": @[@"相机", @"创作", @"直播"], @"all": @YES,
-           @"tapKeyword": @[@"直播"], @"minY": @0.80,
-           @"tapPoint": [NSValue valueWithCGPoint:CGPointMake(0.66, 0.90)] },
+           @"when": @[@"相机", @"创作"], @"all": @YES,
+           @"tapPoint": [NSValue valueWithCGPoint:CGPointMake(0.87, 0.90)] },
 
         // 5) 企业抽屉 → 点 TikTok Shop（排在「点企业」前，避免混淆）
         @{ @"name": @"点TikTok Shop", @"tag": @"tiktok_shop", @"cooldown": @6,
