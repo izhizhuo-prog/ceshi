@@ -690,16 +690,16 @@ static void SNWriteLog(NSString *line) {
     [refresh addTarget:self action:@selector(refreshLogPanel) forControlEvents:UIControlEventTouchUpInside];
     [lp addSubview:refresh];
 
-    UIButton *export = [UIButton buttonWithType:UIButtonTypeCustom];
-    export.tag = 205;
-    export.backgroundColor = [UIColor colorWithRed:0.84 green:0.94 blue:0.99 alpha:1];
-    export.layer.cornerRadius = 9;
-    [export setTitle:@"导出日志" forState:UIControlStateNormal];
-    [export setTitleColor:[UIColor colorWithRed:0.06 green:0.42 blue:0.62 alpha:1] forState:UIControlStateNormal];
-    export.titleLabel.font = [UIFont boldSystemFontOfSize:12];
-    [export addTarget:self action:@selector(exportLog) forControlEvents:UIControlEventTouchUpInside];
-    [lp addSubview:export];
-    self.exportBtn = export;
+    UIButton *expBtn = [UIButton buttonWithType:UIButtonTypeCustom];
+    expBtn.tag = 205;
+    expBtn.backgroundColor = [UIColor colorWithRed:0.84 green:0.94 blue:0.99 alpha:1];
+    expBtn.layer.cornerRadius = 9;
+    [expBtn setTitle:@"导出日志" forState:UIControlStateNormal];
+    [expBtn setTitleColor:[UIColor colorWithRed:0.06 green:0.42 blue:0.62 alpha:1] forState:UIControlStateNormal];
+    expBtn.titleLabel.font = [UIFont boldSystemFontOfSize:12];
+    [expBtn addTarget:self action:@selector(exportLog) forControlEvents:UIControlEventTouchUpInside];
+    [lp addSubview:expBtn];
+    self.exportBtn = expBtn;
 
     UIButton *clear = [UIButton buttonWithType:UIButtonTypeCustom];
     clear.tag = 204;
