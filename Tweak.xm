@@ -270,6 +270,7 @@ static void SNWriteLog(NSString *line) {
 - (BOOL)text:(NSString *)a similarTo:(NSString *)b;
 - (void)dumpViewsNearPoint:(CGPoint)point inWindow:(UIWindow *)win;
 - (BOOL)snFireBottomLiveGestureInWindow:(UIWindow *)win;
+- (BOOL)snTapCollectionCellAtPoint:(CGPoint)point inWindow:(UIWindow *)win hit:(UIView *)hit;
 @end
 
 @implementation SNAutomationEngine
@@ -2438,6 +2439,7 @@ static void SNWriteLog(NSString *line) {
                 NSString *tcl = [tc lowercaseString];
                 BOOL hitName = ([low containsString:@"live"] || [low containsString:@"tab"] ||
                                 [tcl containsString:@"live"] || [tcl containsString:@"tab"] ||
+                                [tcl containsString:@"recordmode"] || [tcl containsString:@"switchrecord"] ||
                                 [act containsString:@"直播"]);
                 if (!hitName) continue;
                 SEL sel = NSSelectorFromString(act);
@@ -2455,6 +2457,113 @@ static void SNWriteLog(NSString *line) {
         }
     }
     return NO;
+}
+
+// 拍摄页底部「相机 创作 直播」经 view诊断确认是 AWESwitchRecordModeCollectionView
+// 的 UICollectionViewCell，且 cell 上挂 UILongPressGestureRecognizer（长按手势）。
+// 合成触摸/手势target直调都不触发它的选中，必须走标准 UICollectionView 选中链路：
+//   selectItemAtIndexPath + delegate collectionView:didSelectItemAtIndexPath:，
+//   并兜底直接触发 cell 父链上手势的 target/action（含长按手势）。
+- (BOOL)snTapCollectionCellAtPoint:(CGPoint)point
+                          inWindow:(UIWindow *)win
+                              hit:(UIView *)hit {
+    if (!hit) return NO;
+    UICollectionViewCell *cell = nil;
+    UICollectionView *cv = nil;
+    UIView *v = hit;
+    while (v) {
+        if (!cell && [v isKindOfClass:[UICollectionViewCell class]]) cell = (UICollectionViewCell *)v;
+        if (!cv && [v isKindOfClass:[UICollectionView class]]) { cv = (UICollectionView *)v; break; }
+        v = v.superview;
+    }
+    if (!cv) return NO;
+    // 只针对拍摄页底部模式切换条，避免误伤商品列表等其他 UICollectionView
+    NSString *cvName = NSStringFromClass(cv.class);
+    NSString *cellName = cell ? NSStringFromClass(cell.class) : @"";
+    if (!([cvName containsString:@"RecordMode"] || [cvName containsString:@"SwitchRecord"] ||
+          [cellName containsString:@"RecordMode"] || [cellName containsString:@"SwitchRecord"])) {
+        return NO;
+    }
+    NSIndexPath *ip = nil;
+    @try { ip = cell ? [cv indexPathForCell:cell] : nil; } @catch (NSException *e) {}
+    if (!ip) {
+        CGPoint cp = [cv convertPoint:point fromView:win];
+        @try { ip = [cv indexPathForItemAtPoint:cp]; } @catch (NSException *e) {}
+    }
+    BOOL fired = NO;
+    // 1) 标准 UICollectionView 选中 + delegate 点击回调（模式切换逻辑通常在这里）
+    if (ip) {
+        @try {
+            [cv selectItemAtIndexPath:ip animated:NO scrollPosition:UICollectionViewScrollPositionNone];
+        } @catch (NSException *e) {}
+        id<UICollectionViewDelegate> del = cv.delegate;
+        if (del && [del respondsToSelector:@selector(collectionView:didSelectItemAtIndexPath:)]) {
+            @try {
+                [del collectionView:cv didSelectItemAtIndexPath:ip];
+                fired = YES;
+                SNWriteLog([NSString stringWithFormat:@"UICollectionView选中(直播tab): %@ delegate=%@ ip=(%ld,%ld)",
+                            NSStringFromClass(cv.class), NSStringFromClass([del class]),
+                            (long)ip.section, (long)ip.item]);
+            } @catch (NSException *e) {
+                SNWriteLog([NSString stringWithFormat:@"UICollectionView delegate点击异常: %@", e.reason]);
+            }
+        }
+    }
+    // 2) 兜底：cell 及父链上手势（含 UILongPressGestureRecognizer）的 target/action 全量直调。
+    //    长按类手势会检查 state，先短暂改成 Ended 再调，调完还原。
+    UIView *gView = hit;
+    int gDepth = 0;
+    while (gView && gDepth < 5) {
+        for (UIGestureRecognizer *g in gView.gestureRecognizers) {
+            if (!g.enabled) continue;
+            NSMutableArray *acts = [NSMutableArray array];
+            NSArray *ts = nil;
+            @try { ts = [g valueForKey:@"_targets"]; } @catch (NSException *e) {}
+            for (id tObj in ts) {
+                id tg = nil; NSString *act = nil;
+                @try { tg = [tObj valueForKey:@"_target"]; act = [tObj valueForKey:@"_action"]; } @catch (NSException *e) {}
+                if (tg && act) [acts addObject:@[tg, act]];
+            }
+            NSArray *tas = nil;
+            @try { tas = [g valueForKey:@"_targetActions"]; } @catch (NSException *e) {}
+            for (id ta in tas) {
+                id tg = nil; NSString *act = nil;
+                @try { tg = [ta valueForKey:@"_target"]; act = [ta valueForKey:@"_action"]; } @catch (NSException *e) {}
+                if (tg && act) [acts addObject:@[tg, act]];
+            }
+            NSInteger oldState = g.state;
+            if (acts.count) {
+                @try { [g setValue:@(UIGestureRecognizerStateEnded) forKey:@"state"]; } @catch (NSException *e) {}
+            }
+            for (NSArray *pair in acts) {
+                id tg = pair[0]; NSString *act = pair[1];
+                SEL sel = NSSelectorFromString(act);
+                if (![tg respondsToSelector:sel]) continue;
+                NSMethodSignature *sig = [tg methodSignatureForSelector:sel];
+                if (!sig) continue;
+                NSInvocation *inv = [NSInvocation invocationWithMethodSignature:sig];
+                [inv setTarget:tg];
+                [inv setSelector:sel];
+                if (sig.numberOfArguments >= 3) { id arg = g; [inv setArgument:&arg atIndex:2]; }
+                @try {
+                    [inv invoke];
+                    fired = YES;
+                    SNWriteLog([NSString stringWithFormat:@"UICollectionView手势直调(直播tab): %@ %@ on %@",
+                                NSStringFromClass([tg class]), act, NSStringFromClass(g.class)]);
+                } @catch (NSException *e) {}
+            }
+            if (acts.count) {
+                @try { [g setValue:@(oldState) forKey:@"state"]; } @catch (NSException *e) {}
+            }
+        }
+        gView = gView.superview;
+        gDepth++;
+    }
+    if (fired) {
+        SNWriteLog([NSString stringWithFormat:@"拍摄页直播tab点击完成: cell=%@ cv=%@",
+                    cell ? NSStringFromClass(cell.class) : @"无", NSStringFromClass(cv.class)]);
+    }
+    return fired;
 }
 
 - (void)tapAtPoint:(CGPoint)point {
@@ -2488,6 +2597,10 @@ static void SNWriteLog(NSString *line) {
         }
         v = v.superview;
     }
+
+    // 0.5) 拍摄页底部「直播」tab（AWESwitchRecordModeCollectionView 的 cell）：
+    //      标准 UICollectionView 选中 + delegate 点击 + 长按手势直调，优先于合成触摸策略
+    if ([self snTapCollectionCellAtPoint:point inWindow:win hit:hit]) return;
 
     NSInteger tid = (NSInteger)(arc4random_uniform(100000) + 1);
         // 策略 0 / 2：经 UIApplication sendEvent: 走系统完整分发，触发手势识别器
