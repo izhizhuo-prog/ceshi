@@ -790,12 +790,12 @@ static void SNWriteLog(NSString *line) {
            @"tapPoint": pPlus },
 
         // 4) 拍摄页「相机 创作 直播」→ 点底部「直播」标签
-        // 真机视频实测：底部「相机」约 x0.55、「创作」约 x0.71、「直播」约 x0.87。
-        // 之前两处坑：① 兜底点 0.66 点在「创作」上；② 用 tapKeyword 认「直播」时，
-        // 若 OCR 把「相机 创作 直播」识别成一整行，点框中心仍落在「创作」上，卡在拍摄页。
-        // 拍摄页底部三个标签位置固定，认出「相机+创作」即直接用实测坐标点「直播」最稳。
+        // 真机诊断：OCR 能认出「直播」，但常漏认灰色小字「相机/创作」。
+        // 用 liveTab 自判定：只要认出底部独立的「直播」二字，直接点它的文字框中心（不猜坐标）；
+        // 若三个标签被连成一整行，则回退到实测坐标 (0.87,0.90)。不命中则跳过本规则，
+        // 避免落到「兜底关X/返回」把拍摄页关掉造成「点+进不去」死循环。
         @{ @"name": @"拍摄页点直播", @"tag": @"shoot_live", @"cooldown": @6,
-           @"when": @[@"相机", @"创作"], @"all": @YES,
+           @"when": @[@"直播"], @"liveTab": @YES,
            @"tapPoint": [NSValue valueWithCGPoint:CGPointMake(0.87, 0.90)] },
 
         // 5) 企业抽屉 → 点 TikTok Shop（排在「点企业」前，避免混淆）
@@ -888,7 +888,13 @@ static void SNWriteLog(NSString *line) {
 
         CGPoint p = CGPointZero;
         BOOL hit = NO;
-        if ([r[@"closeSymbol"] boolValue]) {
+        if ([r[@"liveTab"] boolValue]) {
+            // 只有底部确实认出「直播」标签才算拍摄页；否则直接跳到下一条规则，
+            // 绝不能落到本规则的 tapPoint 去误点别的页面
+            if (![self hitBottomLiveTab:items size:size point:&p]) continue;
+            hit = YES;
+        }
+        if (!hit && [r[@"closeSymbol"] boolValue]) {
             hit = [self hitCloseSymbol:items size:size point:&p];
         }
         if (!hit && r[@"tapKeyword"]) {
@@ -1281,6 +1287,53 @@ static void SNWriteLog(NSString *line) {
     *outPoint = CGPointMake((norm.origin.x + norm.size.width * 0.5) * size.width,
                             (1.0f - norm.origin.y - norm.size.height * 0.5) * size.height);
     return YES;
+}
+
+// 拍摄页底部「相机 创作 直播」里的「直播」标签精确定位。
+// 真机诊断：OCR 能认出「直播」二字，但常漏认旁边灰色小字「相机/创作」，
+// 所以不要求三词全中；只要底部区域认出「直播」就点它。
+// 分两种情况：
+//   A) 单独认出「直播」(短框) → 直接点该框中心，最准；
+//   B) OCR 把整行连成一句(如「相机 创作 直播」) → 点实测坐标 (0.87,0.90)，避免点偏到「创作」。
+// 排除「开启直播/开始直播/直播商品/直播竞拍」等其它页面的长按钮词，绝不误点。
+- (BOOL)hitBottomLiveTab:(NSArray<NSDictionary *> *)items
+                    size:(CGSize)size
+                   point:(CGPoint *)outPoint {
+    NSArray *exclude = @[@"开播", @"开启", @"开始", @"商品", @"竞拍", @"拍卖",
+                         @"总结", @"优惠", @"添加", @"回放", @"结束", @"记录", @"预告"];
+    NSDictionary *shortBest = nil;
+    NSUInteger shortLen = NSUIntegerMax;
+    BOOL wholeRow = NO;
+    for (NSDictionary *item in items) {
+        NSString *t = [item[@"text"] stringByTrimmingCharactersInSet:
+                       [NSCharacterSet whitespaceAndNewlineCharacterSet]];
+        if (![t containsString:@"直播"]) continue;
+        BOOL bad = NO;
+        for (NSString *e in exclude) { if ([t containsString:e]) { bad = YES; break; } }
+        if (bad) continue;
+        CGRect norm = [item[@"box"] CGRectValue];
+        // Vision 原点左下 → 转 UIKit 归一化 y（0 顶 1 底）
+        CGFloat cy = 1.0f - norm.origin.y - norm.size.height * 0.5;
+        if (cy < 0.70) continue;   // 必须是下半屏标签行，排除顶部/中间的「直播」
+        // 整行识别（含「相机」或「创作」或明显是一整句）→ 记下，等没有独立短框时用实测坐标
+        if ([t containsString:@"相机"] || [t containsString:@"创作"] || t.length > 4) {
+            wholeRow = YES;
+            continue;
+        }
+        // 独立的「直播」短框 → 选最短的（最准，优先）
+        if (t.length < shortLen) { shortLen = t.length; shortBest = item; }
+    }
+    if (shortBest) {
+        CGRect norm = [shortBest[@"box"] CGRectValue];
+        *outPoint = CGPointMake((norm.origin.x + norm.size.width * 0.5) * size.width,
+                                (1.0f - norm.origin.y - norm.size.height * 0.5) * size.height);
+        return YES;
+    }
+    if (wholeRow) {
+        *outPoint = CGPointMake(0.87 * size.width, 0.90 * size.height);
+        return YES;
+    }
+    return NO;
 }
 
 // 检查识别结果里有没有「商品序号 1 2 3 4」：独立的单个数字 1~9（商品卡左上角序号）。
