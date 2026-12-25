@@ -325,7 +325,7 @@ static void SNWriteLog(NSString *line) {
     self.timer = [NSTimer scheduledTimerWithTimeInterval:kSNHeartbeat
                                                  target:self selector:@selector(scanOnce)
                                                userInfo:nil repeats:YES];
-    SNWriteLog([NSString stringWithFormat:@"【v1212 新版·已加商品识别+直播间守卫修复】启动：默认 %.0f 分钟后下播、下播后 1~5 分随机循环开播、共 %ld 次，点「一键开播」开始%@",
+    SNWriteLog([NSString stringWithFormat:@"【v1214 新版·商品集圆圈坐标修复】启动：默认 %.0f 分钟后下播、下播后 1~5 分随机循环开播、共 %ld 次，点「一键开播」开始%@",
                 [self defaultCloseTotalMin], (long)self.loopLeft, self.fused ? @"（当前已熔断）" : @""]);
 }
 
@@ -378,7 +378,7 @@ static void SNWriteLog(NSString *line) {
     // 左上角标题（带版本号水印，方便肉眼确认装的是不是最新版）
     UILabel *title = [[UILabel alloc] init];
     title.tag = 100;
-    title.text = @"一键开播 · 定时下播  v1212";
+    title.text = @"一键开播 · 定时下播  v1214";
     title.font = [UIFont boldSystemFontOfSize:14];
     title.textColor = [UIColor colorWithRed:0.35 green:0.38 blue:0.44 alpha:1];
     [panel addSubview:title];
@@ -960,7 +960,7 @@ static void SNWriteLog(NSString *line) {
 - (NSInteger)snDetectStage:(NSString *)joined items:(NSArray<NSDictionary *> *)items {
     if ([self isLiveRoomScreen:joined]) return 9;
     if ([self text:joined containsAny:@[@"已加入直播", @"件商品已加入", @"商品已下架"]]) return 7;
-    if ([self text:joined containsAny:@[@"直播商品组合", @"全部添加"]]) return 6;
+    if ([self text:joined containsAny:@[@"直播商品组合", @"全部添加", @"LIVE product set", @"Add all"]]) return 6;
     if ([self text:joined containsAny:@[@"直播商品集"]]) return 5;
     if ([self text:joined containsAny:@[@"TikTok Shop", @"添加游戏"]]) return 3;
     if ([self text:joined containsAny:@[@"选择直播商品", @"一口价", @"通过一口价发品"]]) return 4;
@@ -1388,17 +1388,22 @@ static void SNWriteLog(NSString *line) {
         // 商品集名字是随机的，绝不能写死或作为识别依据；
         // 用 firstDot 按通用「件商品」行定位最靠上的第一个商品集，再点其左侧圆圈。
         @{ @"name": @"选商品集圆圈", @"tag": @"pick_dot", @"cooldown": @6,
-           @"when": @[@"直播商品组合"],
+           @"when": @[@"直播商品组合", @"LIVE product set"],
            @"forbidFlag": @"pickedSet",
            @"firstDot": @YES,
            @"flagSet": @"pickedSet" },
 
         // 10) 已选中商品集 → 点底部「全部添加」
+        //     1214 成功那次「点全部添加」走的是策略3「驱动识别器成功 LynxTouchHandler」；
+        //     1234 卡死是因为旧版点完清了 pickedSet，导致下一轮又回到规则9「选商品集圆圈」，
+        //     两条规则 tag 交替，sameRuleTapCount 永远到不了2，策略轮换永不触发，
+        //     一直停在无效的「策略0 sendEvent」，「全部添加」点不动。
+        //     修复：点「全部添加」不清 pickedSet，让它连续执行以触发策略轮换；
+        //     pickedSet 只在真正离开「直播商品组合」页(进入阶段6)时重置。
         @{ @"name": @"点全部添加", @"tag": @"add_all", @"cooldown": @6,
-           @"when": @[@"全部添加"],
+           @"when": @[@"全部添加", @"Add all"],
            @"requireFlag": @"pickedSet",
-           @"tapKeyword": @[@"全部添加"], @"minY": @0.80,
-           @"flagClear": @"pickedSet" },
+           @"tapKeyword": @[@"全部添加", @"Add all"], @"minY": @0.80 },
 
         // 11) 「结果 / 多少件商品已加入直播」页 → 点左上 <
         //     命中即视为商品已加好（didAddGoods 不可逆），此后绝不再返回去重加商品。
@@ -1464,6 +1469,9 @@ static void SNWriteLog(NSString *line) {
         SNWriteLog([NSString stringWithFormat:@"【页面识别】阶段 #%ld→#%ld（自动跟随当前屏幕，手动操作也能接上）",
                     (long)self.snStage, (long)stage]);
         self.snStage = stage;
+        // 每次新进入「直播商品组合」页，从选圆圈重新开始（清 pickedSet，保证顺序：
+        // 选圆圈 → 连续点全部添加直至生效/策略轮换，绝不与规则9交替打断轮换）
+        if (stage == 6) [self.adaptiveFlags removeObject:@"pickedSet"];
         // 页面变了就重置「同一规则连点」判断，避免误判而疯狂换策略
         self.sameRuleTapCount = 0;
         self.lastTapOcrText = nil;
@@ -2066,26 +2074,47 @@ static void SNWriteLog(NSString *line) {
 }
 
 // 「直播商品组合」页：点第一个商品集左侧的圆圈选中。
-// 商品集名字是随机的，绝不能写死或作为识别关键词；
-// 改为认通用的「件商品」描述行定位第一个商品集，再点其左侧圆圈(x≈0.10)。
-// 取最靠上(UIKit cy 最大)的「件商品」行 = 第一个商品集；认不出时回退实测坐标。
+// 商品集名字是随机的，绝不能写死或作为识别关键词。
+// 1131 图鉴 + 1234 触摸透视实证（UIKit 归一化坐标，0=顶、1=底）：
+//   「直播商品组合」y=0.0815、「⑦ 2033>」y=0.1549、「21件商品」y=0.1751、
+//   「100 件商品」y=0.2696、「全部添加」y=0.9193；
+//   真实圆圈是屏幕 (46.7,133.7) 处 18.67×18.67 的 UILynxView ≈ (0.12, 0.155)。
+// 圆圈与「⑦ 2033>」商品集名称行同高，在「件商品」描述行上方约 0.020。
+// 致命 bug 修复：UIKit 里 cy 越小越靠上！旧版误写「cy 最大=最靠上」，
+// 结果选中最下面那行「100 件商品」(0.2696)，减 0.015 后被 clamp 到 0.22，
+// 点到 (39,186)，比真实圆圈 (46.7,133.7) 低了 52 像素，永远选不中商品集！
 - (BOOL)hitFirstSetDot:(NSArray<NSDictionary *> *)items
                   size:(CGSize)size
                  point:(CGPoint *)outPoint {
-    NSDictionary *top = nil;
-    CGFloat bestCy = -1;
+    // 1) 优先：带「>」的商品集名称行（如「⑦ 2033>」「◎2033>」），圆圈与该行同高
+    CGFloat bestTitleCy = 2.0;
+    for (NSDictionary *item in items) {
+        NSString *t = [item[@"text"] stringByTrimmingCharactersInSet:
+                       [NSCharacterSet whitespaceAndNewlineCharacterSet]];
+        if (![t containsString:@">"] && ![t containsString:@"＞"]) continue;
+        if (t.length > 20) continue;
+        CGRect norm = [item[@"box"] CGRectValue];
+        CGFloat cy = 1.0f - norm.origin.y - norm.size.height * 0.5;
+        if (cy > 0.10 && cy < 0.30 && cy < bestTitleCy) bestTitleCy = cy;
+    }
+    // 2) 兜底：取最靠上(cy 最小)的「件商品」描述行，往上推 0.020 对齐圆圈
+    CGFloat bestGoodsCy = 2.0;
     for (NSDictionary *item in items) {
         NSString *t = [item[@"text"] stringByTrimmingCharactersInSet:
                        [NSCharacterSet whitespaceAndNewlineCharacterSet]];
         if (![t containsString:@"件商品"]) continue;
         CGRect norm = [item[@"box"] CGRectValue];
         CGFloat cy = 1.0f - norm.origin.y - norm.size.height * 0.5;
-        if (cy > bestCy) { bestCy = cy; top = item; }
+        if (cy < bestGoodsCy) bestGoodsCy = cy;
     }
-    CGFloat cy = top ? (bestCy - 0.015) : 0.16;   // 副标题略低于圆圈中心，减一点对齐圆圈
+    CGFloat cy = 0.155;
+    if (bestTitleCy < 1.5)      cy = bestTitleCy;          // 命中商品集名称行，最准
+    else if (bestGoodsCy < 1.5) cy = bestGoodsCy - 0.020;  // 兜底：描述行上方
     if (cy < 0.12) cy = 0.12;
-    if (cy > 0.22) cy = 0.22;
-    *outPoint = CGPointMake(0.10 * size.width, cy * size.height);
+    if (cy > 0.20) cy = 0.20;
+    *outPoint = CGPointMake(0.12 * size.width, cy * size.height);
+    SNWriteLog([NSString stringWithFormat:@"选圆圈定位: 商品集行cy=%.3f 件商品行cy=%.3f → 圆圈(%.0f,%.0f)",
+                bestTitleCy, bestGoodsCy, 0.12 * size.width, cy * size.height]);
     return YES;
 }
 
@@ -2960,8 +2989,13 @@ static void SNWriteLog(NSString *line) {
         while (dView && dDepth < 8 && !fired) {
             for (UIGestureRecognizer *g in dView.gestureRecognizers) {
                 if (!g.enabled) continue;
+                // 1234 日志：snTapLynxAtPoint 先发的合成触摸可能把 LynxTouchHandler 推到
+                // Began/Changed 中间态，导致本循环把它 continue 跳过→「全部添加」静默失败、
+                // 落到无效的 sendEvent 策略0。先 reset 复位再喂完整 Began→Ended。
                 if (g.state == UIGestureRecognizerStateBegan ||
-                    g.state == UIGestureRecognizerStateChanged) continue;
+                    g.state == UIGestureRecognizerStateChanged) {
+                    @try { [g reset]; } @catch (NSException *e) {}
+                }
                 // 1205 日志：滚动容器（LynxListContainerView）挂着 UIScrollView 内建识别器，
                 // 驱动它们“成功”只是滚动条长按，会提前收手导致真正接点击的
                 // LynxTouchHandler（更深一层）永远轮不到——一律跳过。
