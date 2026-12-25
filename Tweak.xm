@@ -184,27 +184,27 @@ static BOOL SNClassOverridesTouches(Class cls) {
 //        下播后 30 秒循环重开；讲解间隔缩短，1 分钟内可测到「首次讲解」和
 //        「重复讲解」两种动作。测试通过后把 kSNTestMode 改回 NO 即为正式版。
 //
-//  正式版参数（kSNTestMode = NO）：
-//        ① 默认：下播 3 小时 40~50 分（分钟随机）、下播后 1~5 分随机重开、
-//           循环 99 次（每循环一次减 1），这些都能手动改；
-//        ② 点绿色「▶ 一键开播」→ 程序按屏幕文字自动走完整套开播流程
-//           （点+ → 直播 → 企业/TikTok Shop → 加商品 → 检查序号1 2 3 →
-//            完成 → 开启直播），不固定顺序，靠认字判断页面；
-//        ③ 开播成功后自动「商品讲解」（每小时一次）：
-//           · 首次讲解：点底部购物袋 → 认准序号 1 → 点「讲解」→ 点空白处收起；
-//           · 重复讲解（开播那次已打开讲解，按钮显示「取消讲解」）：
-//             点底部购物袋 → 认准序号 1 → 点「取消讲解」→ 再点「讲解」→ 点空白处收起；
-//        ④ 到点自动下播（右上开关 + 立即结束）→ 等 1~5 分 → 自动循环再开播；
-//        ⑤ 一旦屏幕出现违规字样 → 点 X 或确定 → 下播 → 彻底停止循环，
-//           面板显示「违规中 · 循环停止」，点「▶ 一键开播」才重新开始。
-//        右上角 × 收起面板；「立即测识别」点一下当场看认出的中文。
-//
-//  平时每 15 分钟只扫一次中间弹窗区查违规，几乎不占资源。
+//  【正式版全套功能 v1228】：①~⑥ 全部功能始终启用，与 kSNTestMode 无关；
+//        kSNTestMode 只决定用哪套时间（YES=测试版快速时间，NO=正式版时间）。
+//        ① 每轮上播 3 小时 40~49 分（锁定具体分数并显示、不写「随机」）后下播；
+//           下播后 1~3 分自动重新开始开播；循环 99 次（每次重开软件自动回到 99）；
+//        ② 点绿色「▶ 一键开播」后自动关掉面板，只留右上角常驻倒计时胶囊；
+//           程序按屏幕文字自动走完整套开播流程（点+ → 直播 → 企业/TikTok Shop →
+//           加商品 → 选商品集圆圈 → 全部添加 → 返回两次 → 完成 → 开启直播）；
+//        ③ 开播成功后自动「商品讲解」：先点讲解，之后每 30~60 分随机重讲一次
+//           （重复讲解先点「取消讲解」再点「讲解」→ 点空白收起），面板只显示倒计时；
+//        ④ 红色「■ 停止全部」按钮：一键把定时/循环/开播/下播/讲解/检测全停；
+//        ⑤ 每 15 分钟扫一次中间弹窗区查违规 → 命中即下播并熔断，显示「违规中·循环停止」；
+//           系统「电量低」弹窗出现即点「确定」关掉，避免卡屏；
+//        ⑥ 识别不了的页面自动找小于号 < 或 X 关掉继续走。
 // ============================================================
 
 #pragma mark - 可调参数（真机调试主要改这里）
 
-// ===== 测试版开关：YES=快速测试参数；正式使用改回 NO =====
+// ===== 时间开关：YES=测试版快速时间（10秒开播/1分下播/30秒重开/讲解20秒），NO=正式版时间（3小时40~49分下播/1~3分重开/讲解30~60分）=====
+// v1228：正式版全部功能（停止全部/低电量自动确定/点开播关面板/讲解未生效自动重试/兜底找<或X/重开软件回到99次）照常生效，
+//        仅把 kSNTestMode 设 YES 用测试版时间连测几十次；测稳定后把这一行改回 NO 即为正式版时间，其余无需改动。
+// v1227：点「讲解」后若 Lynx 偶发未接住（未变「取消讲解/展示中」），等 4 秒自动重试点，最多 5 次，避免干等超时放弃
 static BOOL kSNTestMode            = YES;
 static NSTimeInterval kSNOpenDelay       = 10.0;  // 测试版：点「一键开播」后延迟 10 秒进入开播
 static double kSNTestCloseMin      = 1.0;    // 测试版：开播后 1 分钟下播
@@ -213,15 +213,16 @@ static NSTimeInterval kSNTestExplainGap  = 20.0;  // 测试版：每 20 秒讲�
 
 static NSTimeInterval kSNHeartbeat      = 1.0;    // 心跳：每秒刷新倒计时/判断到点，不 OCR
 static NSTimeInterval kSNViolationGap   = 900.0;  // 违规检测：每 15 分钟扫一次（只扫中间弹窗区）
-static NSTimeInterval kSNExplainGap     = 3600.0; // 正式版商品讲解：每小时执行一次
+static NSTimeInterval kSNExplainGapLo   = 1800.0; // 正式版商品讲解间隔下限：30 分钟
+static NSTimeInterval kSNExplainGapHi   = 3600.0; // 正式版商品讲解间隔上限：60 分钟（每次随机）
 static NSTimeInterval kSNExplainDelay   = 6.0;    // 开播成功后延迟几秒再执行第一次讲解（防连续操作卡）
 static NSTimeInterval kSNTapGap         = 1.5;    // 两次点击最小间隔，防连点
 static double kSNDefaultCloseHour     = 3.0;     // 默认下播：3 小时
 static double kSNDefaultCloseMinLo    = 40.0;    // 默认下播分钟随机下限 40
-static double kSNDefaultCloseMinHi    = 50.0;    // 默认下播分钟随机上限 50
+static double kSNDefaultCloseMinHi    = 49.0;    // 默认下播分钟随机上限 49（3小时40~49分）
 static double kSNDefaultReopenLo      = 1.0;     // 下播后自动重开等待随机下限 1 分钟
-static double kSNDefaultReopenHi      = 5.0;     // 下播后自动重开等待随机上限 5 分钟
-static NSInteger kSNDefaultLoopCount  = 99;      // 默认循环 99 次
+static double kSNDefaultReopenHi      = 3.0;     // 下播后自动重开等待随机上限 3 分钟（1~3分）
+static NSInteger kSNDefaultLoopCount  = 99;      // 默认循环 99 次（每次重新打开软件自动回到 99）
 
 static NSString * const kSNCloseHourKey = @"sn_close_hour";  // 下播小时（默认 3）
 static NSString * const kSNCloseMinKey  = @"sn_close_min";   // 下播分钟（留空=随机40~50）
@@ -265,6 +266,12 @@ static NSArray<NSString *> *SNConfirmWords(void) {
     return @[@"ตกลง", @"ยืนยัน", @"ดูรายละเอียด",
              @"确定", @"确认", @"知道了", @"我明白了", @"好的",
              @"OK", @"Confirm", @"Got it", @"Understood"];
+}
+// 系统「电量低」提示 —— 中/英/泰三语（出现即点确定，否则卡住屏幕）
+static NSArray<NSString *> *SNLowBatteryWords(void) {
+    return @[@"แบตเตอรี่ต่ำ", @"แบตเตอรี่ใกล้หมด", @"ระดับแบตเตอรี่ต่ำ",
+             @"电量低", @"低电量", @"电量不足", @"电池电量低", @"电池即将耗尽",
+             @"Low Battery", @"Battery Low", @"low battery", @"battery level is low"];
 }
 
 // 汇总三语关键词的小工具
@@ -376,6 +383,8 @@ static void SNWriteLog(NSString *line) {
 @property (nonatomic, strong) NSDate  *lastTapTime;
 @property (nonatomic, strong) NSDate  *lastViolationTime;
 @property (nonatomic, strong) NSDate  *lastViolationScan; // 上次违规检测时刻（15 分钟一次）
+@property (nonatomic, strong) NSDate  *lastLowBatteryTime; // 上次处理电量低弹窗时刻（节流防连点）
+@property (nonatomic, strong) NSDate  *lastLowScanTime;    // 上次空闲低电量弹窗巡检时刻
 @property (nonatomic, assign) BOOL     scanning;         // 防重入：上一轮 OCR 没完不启动下一轮
 @property (nonatomic, weak)   UIWindow *hostWindow;       // 挂载浮层的主窗口（弱引用）
 @property (nonatomic, strong) UIButton *iconBtn;          // 收起态常驻倒计时浮条（显示距下次开播/下播倒计时，点开面板）
@@ -398,6 +407,8 @@ static void SNWriteLog(NSString *line) {
 @property (nonatomic, assign) BOOL     explainFirstDone;   // 本轮直播首次讲解是否已完成（决定下次是否「重复讲解」）
 @property (nonatomic, strong) NSDate  *nextExplainDate;    // 下一次讲解时刻（开播后马上，之后每小时/测试版20秒）
 @property (nonatomic, strong) NSDate  *explainEnterTime;   // 当前讲解步骤进入时刻（超时保护）
+@property (nonatomic, assign) NSInteger explainRetry;      // v1227：点「讲解」未生效时的重试次数
+@property (nonatomic, strong) NSDate  *explainLastStartTap; // v1227：上次点「讲解」的时刻（用于延迟重试）
 @property (nonatomic, copy)   NSString *explainStatus;     // 面板显示的讲解状态
 @property (nonatomic, strong) NSDate  *pendingOpenDate;    // 测试版：点一键开播后延迟 10 秒进入开播的时刻
 @property (nonatomic, strong) UITextField *closeHourField; // 下播：小时输入（默认 3）
@@ -405,6 +416,8 @@ static void SNWriteLog(NSString *line) {
 @property (nonatomic, strong) UITextField *reopenField;    // 下播后重开等待分钟（留空=随机1~5）
 @property (nonatomic, strong) UITextField *loopField;      // 循环次数（默认 99）
 @property (nonatomic, strong) UIButton *saveBtn;           // 「▶ 一键开播」（复用旧属性名）
+@property (nonatomic, strong) UIButton *stopBtn;           // 「■ 停止全部」：按完全部功能立即停止
+@property (nonatomic, assign) BOOL     stoppedByUser;       // 用户点了停止：心跳/定时/讲解/循环全部停机
 @property (nonatomic, strong) UIButton *reenableBtn;       // 熔断后重新启用
 @property (nonatomic, strong) UIButton *testBtn;           // 手动「立即测识别」
 @property (nonatomic, strong) UIButton *logBtn;            // 面板「查看日志」按钮
@@ -448,8 +461,8 @@ static void SNWriteLog(NSString *line) {
     dispatch_once(&once, ^{
         e = [[self alloc] init];
         e.fused = [NSUserDefaults.standardUserDefaults boolForKey:kSNFusedKey];
-        NSInteger left = [NSUserDefaults.standardUserDefaults integerForKey:kSNLoopLeftKey];
-        e.loopLeft = left > 0 ? left : kSNDefaultLoopCount;
+        // 用户要求：每次重新打开软件，循环自动回到 99 次；不读、不持久化剩余次数
+        e.loopLeft = kSNDefaultLoopCount;
     });
     return e;
 }
@@ -480,8 +493,8 @@ static void SNWriteLog(NSString *line) {
                                                userInfo:nil repeats:YES];
     NSInteger dylibCnt = SNSimnoteDylibCount();
     BOOL hidOK = SNInitHIDSymbols();
-    SNWriteLog([NSString stringWithFormat:@"【v1225 新版·HID真实触摸已打通+修复商品误判回退】启动：默认 %.0f 分钟后下播、下播后 1~5 分随机循环开播、共 %ld 次，点「一键开播」开始%@",
-                [self defaultCloseTotalMin], (long)self.loopLeft, self.fused ? @"（当前已熔断）" : @""]);
+    SNWriteLog([NSString stringWithFormat:@"【v1228 正式版全套功能·当前用测试版时间连测】HID真实触摸+讲解未生效自动重试+停止全部+低电量弹窗自动确定 全部已启用；时间：10 秒开播 / 1 分钟下播 / 下播后 30 秒循环重开 / 讲解每 20 秒 / 每 15 分钟查违规，共 %ld 次，点「一键开播」开始(自动关面板)——测稳定后把 kSNTestMode 改回 NO 即切正式版时间%@",
+                (long)self.loopLeft, self.fused ? @"（当前已熔断）" : @""]);
     SNWriteLog(hidOK
         ? @"【HID真实触摸通道就绪】点击改用系统级 IOHIDEvent，iOS 自行生成真实 UITouch，可过 Lynx 底层校验；每步点击会打「HID真实触摸已发」"
         : @"⚠️【HID真实触摸通道不可用】私有符号未取到，自动降级为旧版合成触摸；如圆圈仍选不中请先确认系统版本兼容性");
@@ -542,7 +555,7 @@ static void SNWriteLog(NSString *line) {
     // 左上角标题（带版本号水印，方便肉眼确认装的是不是最新版）
     UILabel *title = [[UILabel alloc] init];
     title.tag = 100;
-    title.text = @"一键开播 · 定时下播  v1225";
+    title.text = @"一键开播 · 定时下播  v1228（正式功能·测试时间）";
     title.font = [UIFont boldSystemFontOfSize:14];
     title.textColor = [UIColor colorWithRed:0.35 green:0.38 blue:0.44 alpha:1];
     [panel addSubview:title];
@@ -604,7 +617,7 @@ static void SNWriteLog(NSString *line) {
     unitH.textColor = [UIColor colorWithRed:0.35 green:0.38 blue:0.44 alpha:1];
     [card addSubview:unitH];
 
-    // 分钟输入（留空=随机 40~50）
+    // 分钟输入（留空=40~49 分，实际锁定多少分就显示多少分，不写「随机」）
     UITextField *f1 = [[UITextField alloc] init];
     f1.tag = 104;
     f1.keyboardType = UIKeyboardTypeNumberPad;
@@ -613,18 +626,18 @@ static void SNWriteLog(NSString *line) {
     f1.backgroundColor = [UIColor colorWithRed:0.66 green:0.88 blue:0.68 alpha:1];
     f1.layer.cornerRadius = 10;
     f1.textColor = [UIColor colorWithRed:0.10 green:0.40 blue:0.20 alpha:1];
-    f1.placeholder = @"随机";
+    f1.placeholder = @"40-49";
     [card addSubview:f1];
     self.closeField = f1;
 
     UILabel *unitM = [[UILabel alloc] init];
     unitM.tag = 110;
-    unitM.text = @"分(随机40-50)";
+    unitM.text = @"分(默认 40-49 分)";
     unitM.font = [UIFont systemFontOfSize:12];
     unitM.textColor = [UIColor colorWithRed:0.35 green:0.38 blue:0.44 alpha:1];
     [card addSubview:unitM];
 
-    // 第二行：下播后重开等待分钟（留空=随机 1~5）
+    // 第二行：下播后重开等待分钟（留空=1~3 分）
     UILabel *l2 = [[UILabel alloc] init];
     l2.tag = 111;
     l2.text = @"下播后重开等待";
@@ -639,17 +652,17 @@ static void SNWriteLog(NSString *line) {
     f2.backgroundColor = [UIColor colorWithRed:0.99 green:0.80 blue:0.48 alpha:1];
     f2.layer.cornerRadius = 10;
     f2.textColor = [UIColor colorWithRed:0.50 green:0.28 blue:0.02 alpha:1];
-    f2.placeholder = @"随机";
+    f2.placeholder = @"1-3";
     [card addSubview:f2];
     self.reopenField = f2;
     UILabel *unitR = [[UILabel alloc] init];
     unitR.tag = 112;
-    unitR.text = @"分钟后自动循环开播（留空随机1-5）";
+    unitR.text = @"分钟后自动循环开播（默认 1-3 分）";
     unitR.font = [UIFont systemFontOfSize:12];
     unitR.textColor = [UIColor colorWithRed:0.35 green:0.38 blue:0.44 alpha:1];
     [card addSubview:unitR];
 
-    // 第三行：循环次数（默认 99，每循环一次减 1）
+    // 第三行：循环次数（默认 99，每次重新打开软件自动回到 99）
     UILabel *l3 = [[UILabel alloc] init];
     l3.tag = 113;
     l3.text = @"循环次数";
@@ -669,7 +682,7 @@ static void SNWriteLog(NSString *line) {
     self.loopField = f3;
     UILabel *unitL = [[UILabel alloc] init];
     unitL.tag = 115;
-    unitL.text = @"次（默认99，默认循环，每轮减1）";
+    unitL.text = @"次（每次重开软件自动回到99）";
     unitL.font = [UIFont systemFontOfSize:12];
     unitL.textColor = [UIColor colorWithRed:0.35 green:0.38 blue:0.44 alpha:1];
     [card addSubview:unitL];
@@ -694,6 +707,17 @@ static void SNWriteLog(NSString *line) {
     [save addTarget:self action:@selector(startOneClickOpen) forControlEvents:UIControlEventTouchUpInside];
     [panel addSubview:save];
     self.saveBtn = save;
+
+    // 红色「■ 停止全部」按钮：按下去把定时/循环/讲解/开播/下播/违规检测全部停机
+    UIButton *stop = [UIButton buttonWithType:UIButtonTypeCustom];
+    stop.backgroundColor = [UIColor colorWithRed:0.86 green:0.25 blue:0.22 alpha:1];
+    stop.layer.cornerRadius = 12;
+    [stop setTitle:@"■ 停止全部（关闭所有功能）" forState:UIControlStateNormal];
+    [stop setTitleColor:[UIColor whiteColor] forState:UIControlStateNormal];
+    stop.titleLabel.font = [UIFont boldSystemFontOfSize:15];
+    [stop addTarget:self action:@selector(stopAll) forControlEvents:UIControlEventTouchUpInside];
+    [panel addSubview:stop];
+    self.stopBtn = stop;
 
     // 橙色「重新启用」按钮（熔断时显示）
     UIButton *reenable = [UIButton buttonWithType:UIButtonTypeCustom];
@@ -783,9 +807,9 @@ static void SNWriteLog(NSString *line) {
     // 常驻倒计时浮条：右侧靠上，宽高由 refreshMiniBar 按文字自适应
     self.iconBtn.frame = CGRectMake(w - 146, h * 0.22, 134, 28);
 
-    // 面板：居中，宽 w-40，高 616（容纳下播时间/重开等待/循环次数三行 + 按钮 + 采集开关 + 诊断 + 日志入口）
+    // 面板：居中，宽 w-40，高 668（容纳下播时间/重开等待/循环次数三行 + 开播/停止按钮 + 采集开关 + 诊断 + 日志入口）
     CGFloat pw = w - 40;
-    CGFloat ph = 616;
+    CGFloat ph = 668;
     self.panel.frame = CGRectMake(20, (h - ph) * 0.28, pw, ph);
 
     [self.panel viewWithTag:100].frame = CGRectMake(18, 16, 240, 24);       // 标题
@@ -816,13 +840,14 @@ static void SNWriteLog(NSString *line) {
 
     self.saveBtn.frame = CGRectMake(16, 340, pw - 32, 48);    // ▶ 一键开播
     self.reenableBtn.frame = CGRectMake(16, 340, pw - 32, 48);
-    self.testBtn.frame = CGRectMake(16, 396, pw - 32, 32);
-    self.logBtn.frame = CGRectMake(16, 434, pw - 32, 32);
+    self.stopBtn.frame = CGRectMake(16, 394, pw - 32, 44);    // ■ 停止全部
+    self.testBtn.frame = CGRectMake(16, 444, pw - 32, 32);
+    self.logBtn.frame = CGRectMake(16, 482, pw - 32, 32);
     CGFloat halfW = (pw - 32 - 8) / 2.0;   // 采集/透视两个开关并排
-    self.collectBtn.frame = CGRectMake(16, 472, halfW, 32);
-    self.spyBtn.frame = CGRectMake(16 + halfW + 8, 472, halfW, 32);
-    self.stepLabel.frame = CGRectMake(16, 510, pw - 32, 20);
-    self.diagLabel.frame = CGRectMake(16, 532, pw - 32, 76);
+    self.collectBtn.frame = CGRectMake(16, 520, halfW, 32);
+    self.spyBtn.frame = CGRectMake(16 + halfW + 8, 520, halfW, 32);
+    self.stepLabel.frame = CGRectMake(16, 558, pw - 32, 20);
+    self.diagLabel.frame = CGRectMake(16, 580, pw - 32, 76);
 
     // 日志窗口：占屏中央大部分，可上下滚动，带「刷新 / 导出 / 清空 / 关闭」
     CGFloat lw = w - 30;
@@ -1259,6 +1284,7 @@ static void SNWriteLog(NSString *line) {
 
 - (NSString *)stateLine {
     NSString *tag = kSNTestMode ? @"【测试版】" : @"";
+    if (self.stoppedByUser) return @"已手动停止全部功能\n点「▶ 一键开播」重新开始";
     if (self.fused) return [NSString stringWithFormat:@"%@违规中 · 循环停止\n点「一键开播」重新开始", tag];
     NSDate *now = [NSDate date];
     if (self.pendingOpenDate) {
@@ -1271,8 +1297,14 @@ static void SNWriteLog(NSString *line) {
                 tag, (long)self.loopLeft, self.lastRuleTag ?: @"等待识别"];
     }
     if (self.explainPhase > 0) {
-        return [NSString stringWithFormat:@"%@商品讲解(每%.0f秒一次)\n%@",
-                tag, [self explainGap], self.explainStatus ?: @"准备中"];
+        // 不显示固定讲解时长，只显示距下次讲解的倒计时
+        NSString *cd = @"";
+        if (self.nextExplainDate) {
+            NSTimeInterval er = [self.nextExplainDate timeIntervalSinceDate:now];
+            if (er > 0) cd = [NSString stringWithFormat:@"\n下次讲解倒计时 %@", [self formatRemain:er]];
+        }
+        return [NSString stringWithFormat:@"%@商品讲解中\n%@%@",
+                tag, self.explainStatus ?: @"准备中", cd];
     }
     if (self.chain.count > 0) {
         NSString *step = self.stepIndex < self.chain.count ? self.chain[self.stepIndex][@"name"] : @"";
@@ -1282,14 +1314,13 @@ static void SNWriteLog(NSString *line) {
     if (self.nextIsClose) {
         NSTimeInterval remain = self.nextFireDate ? [self.nextFireDate timeIntervalSinceDate:now] : 0;
         if (remain > 0) {
-            return [NSString stringWithFormat:@"%@直播中 · 下播倒计时%@\n%@",
-                tag,
-                self.loopLeft > 0 ? [NSString stringWithFormat:@"(剩%ld次)", (long)self.loopLeft] : @"",
-                [self formatRemain:remain]];
+            // 显示本轮锁定的具体下播分钟数（不显示「随机」字样）+ 倒计时
+            return [NSString stringWithFormat:@"%@直播中 · 本轮%.0f分下播(剩%ld次)\n倒计时 %@",
+                tag, self.nextCloseMin, (long)self.loopLeft, [self formatRemain:remain]];
         }
         return [NSString stringWithFormat:@"%@准备下播…", tag];
     }
-    // 下播完成、等待（测试版 30 秒 / 正式版 1~5 分）重开
+    // 下播完成、等待（测试版 30 秒 / 正式版 1~3 分）重开
     if (self.loopLeft > 0 && self.nextFireDate) {
         NSTimeInterval remain = [self.nextFireDate timeIntervalSinceDate:now];
         if (remain > 0) {
@@ -1304,6 +1335,7 @@ static void SNWriteLog(NSString *line) {
 // 收起态胶囊浮条的一行短文案：每秒刷新，让人一眼看到程序在跑、距离下次开播/下播还有多久
 - (NSString *)miniStatusText {
     NSString *tag = kSNTestMode ? @"测" : @"";
+    if (self.stoppedByUser) return @"■ 已手动停止 · 点此开播";
     if (self.fused) return @"⛔ 已熔断 · 点开重启";
     NSDate *now = [NSDate date];
     if (self.pendingOpenDate) {
@@ -1339,8 +1371,8 @@ static void SNWriteLog(NSString *line) {
     // 用户不用发日志、看一眼右上角就能确认是否只剩 1 份新版在运行。
     NSInteger dc = SNSimnoteDylibCount();
     NSString *prefix = dc > 1
-        ? [NSString stringWithFormat:@"⚠%ld份 v1225 ", (long)dc]
-        : @"v1225 ";
+        ? [NSString stringWithFormat:@"⚠%ld份 v1228 ", (long)dc]
+        : @"v1228 ";
     NSString *txt = [prefix stringByAppendingString:[self miniStatusText]];
     if (![txt isEqualToString:[self.iconBtn titleForState:UIControlStateNormal]]) {
         [self.iconBtn setTitle:txt forState:UIControlStateNormal];
@@ -1433,6 +1465,33 @@ static void SNWriteLog(NSString *line) {
     [self refreshMiniBar];
 }
 
+// 用户点「■ 停止全部」：一次性关掉所有功能（定时/循环/开播/下播/讲解/违规检测/采集/透视/计时器），
+// 只保留右上角浮条显示「已手动停止」，再点「▶ 一键开播」才会重新开始。
+- (void)stopAll {
+    // 保留心跳 timer 仅用于刷新「已手动停止」浮条，绝不 OCR/不点击/不动作；
+    // 这样点「▶ 一键开播」只需清 stoppedByUser 即可立即恢复，且不重复打启动日志。
+    self.stoppedByUser = YES;
+    self.fused = NO;
+    self.fuseAfterClose = NO;
+    self.chain = nil;
+    self.adaptiveMode = NO;
+    self.pendingOpenDate = nil;
+    self.nextFireDate = nil;
+    self.nextExplainDate = nil;
+    self.explainPhase = 0;
+    self.explainEnterTime = nil;
+    self.nextIsClose = NO;
+    self.collectMode = NO;
+    self.touchSpyMode = NO;
+    self.adaptiveFlags = [NSMutableSet set];
+    self.ruleLastRun = [NSMutableDictionary dictionary];
+    [self resetExplainState];
+    [self dismissKeyboard];
+    SNWriteLog(@"【■ 已手动停止全部功能】定时/循环/开播/下播/讲解/违规检测/采集/透视已全部停机，点「▶ 一键开播」重新开始");
+    [self refreshPanelInfo];
+    [self refreshMiniBar];
+}
+
 // 用户点「立即测识别」：当场抓当前屏幕 OCR 一次，把认出的中文写进诊断行
 - (void)testRecognizeNow {
     [self dismissKeyboard];
@@ -1465,8 +1524,8 @@ static void SNWriteLog(NSString *line) {
 // 引擎按屏幕文字自动加商品 → 检查商品序号 → 点完成 → 点开启直播；开播成功后锁定时长并倒计时下播
 - (void)startOneClickOpen {
     double hour = [self.closeHourField.text doubleValue];
-    double cmin = [self.closeField.text doubleValue];   // 0 = 随机 40~50
-    double rmin = [self.reopenField.text doubleValue];  // 0 = 随机 1~5
+    double cmin = [self.closeField.text doubleValue];   // 0 = 随机 40~49
+    double rmin = [self.reopenField.text doubleValue];  // 0 = 随机 1~3
     NSInteger loops = self.loopField.text.length ? [self.loopField.text integerValue] : kSNDefaultLoopCount;
     if (loops <= 0) loops = kSNDefaultLoopCount;
     if (hour < 0) hour = kSNDefaultCloseHour;
@@ -1480,6 +1539,7 @@ static void SNWriteLog(NSString *line) {
     [d synchronize];
 
     self.fused = NO;
+    self.stoppedByUser = NO;   // 重新开播，清除此前的手动停止
     self.fuseAfterClose = NO;
     self.chain = nil;
     self.adaptiveMode = NO;
@@ -1488,8 +1548,6 @@ static void SNWriteLog(NSString *line) {
     self.snStage = 0;
     self.ruleLastRun = [NSMutableDictionary dictionary];
     self.loopLeft = loops;
-    [d setInteger:loops forKey:kSNLoopLeftKey];
-    [d synchronize];
     self.nextCloseMin = 0;   // 开播成功时再锁定真实下播分钟（含随机）
     self.nextReopenMin = 0;
     self.nextFireDate = nil;
@@ -1506,10 +1564,14 @@ static void SNWriteLog(NSString *line) {
     } else {
         self.pendingOpenDate = nil;
         [self startAdaptiveReopen];
-        SNWriteLog([NSString stringWithFormat:@"【一键开播】下播 %.0f 小时+%.0f 分钟(0=随机40-50)、重开等待 %.0f 分(0=随机1-5)、循环 %ld 次",
+        SNWriteLog([NSString stringWithFormat:@"【一键开播·正式版】下播 %.0f 小时+%.0f 分钟(0=随机40-49)、下播后 %.0f 分(0=随机1-3)重开、循环 %ld 次、讲解每30~60分随机",
                     hour, cmin, rmin, (long)loops]);
     }
-    [self refreshPanelInfo];
+    // 重新拉起心跳 timer（stopAll 会销毁它；scheduleScan 内部有防重复保护）
+    [self scheduleScan];
+    // 用户要求：点一键开播后立即自动关掉面板窗口，只留右上角常驻倒计时胶囊，不挡直播
+    [self closePanel];
+    [self refreshMiniBar];
 }
 
 - (void)reenableAutomation {
@@ -1914,9 +1976,9 @@ static void SNWriteLog(NSString *line) {
 
 #pragma mark - 商品讲解（开播后马上一次，之后每小时一次；首次点「讲解」，重复先点「取消讲解」再点「讲解」）
 
-// 讲解重复间隔（正式版 1 小时，测试版 20 秒便于一次直播内测到两种动作）
+// 讲解重复间隔（正式版每次随机 30~60 分钟，测试版 20 秒便于一次直播内测到两种动作）
 - (NSTimeInterval)explainGap {
-    return kSNTestMode ? kSNTestExplainGap : kSNExplainGap;
+    return kSNTestMode ? kSNTestExplainGap : SNRandRange(kSNExplainGapLo, kSNExplainGapHi);
 }
 
 // 是否存在独立的商品序号「1」（商品卡左上角黑色方块里的单个 "1"）
@@ -1981,6 +2043,8 @@ static void SNWriteLog(NSString *line) {
 - (void)resetExplainState {
     self.explainPhase = 0;
     self.explainEnterTime = nil;
+    self.explainRetry = 0;
+    self.explainLastStartTap = nil;
     self.nextExplainDate = nil;
     self.explainStatus = nil;
     self.explainFirstDone = NO;
@@ -2101,6 +2165,8 @@ static void SNWriteLog(NSString *line) {
         [self markTap];
         SNWriteLog([NSString stringWithFormat:@"商品讲解%@→点「讲解」(%.0f,%.0f)",
                     isRepeat ? @"(重复)" : @"(首次)", p.x, p.y]);
+        self.explainRetry = 0;
+        self.explainLastStartTap = now;
         self.explainPhase = 4;
         self.explainEnterTime = now;
         self.explainStatus = @"已点讲解，确认成功后收起";
@@ -2111,6 +2177,38 @@ static void SNWriteLog(NSString *line) {
     if (self.explainPhase == 4) {
         // 确认讲解成功（按钮变「取消讲解」或出现「讲解中」），再点空白处收起弹窗
         if (![self explainSucceeded:joined]) {
+            // v1227 自愈：点一次「讲解」后若 Lynx 偶发没接住（按钮仍显示「讲解」，
+            // 未变「取消讲解/展示中/讲解中」），等 4 秒后用当前 OCR 坐标再点一次，
+            // 最多重试 5 次；每次有效重试刷新超时计时，避免干等 25 秒就放弃本轮。
+            BOOL canRetry = self.explainRetry < 5 &&
+                (!self.explainLastStartTap ||
+                 [now timeIntervalSinceDate:self.explainLastStartTap] >= 4.0);
+            if (canRetry) {
+                NSDictionary *retryBtn = nil;
+                for (NSDictionary *item in items) {
+                    NSString *t = item[@"text"];
+                    if (![t containsString:@"讲解"]) continue;
+                    if ([t containsString:@"取消"] || [t containsString:@"停止"] ||
+                        [t containsString:@"讲解中"] || t.length > 6) continue;
+                    retryBtn = item;
+                    break;
+                }
+                if (retryBtn) {
+                    CGRect norm = [retryBtn[@"box"] CGRectValue];
+                    CGPoint p = CGPointMake((norm.origin.x + norm.size.width * 0.5) * size.width,
+                                            (1.0f - norm.origin.y - norm.size.height * 0.5) * size.height);
+                    [self tapAtPoint:p];
+                    [self markTap];
+                    self.explainRetry += 1;
+                    self.explainLastStartTap = now;
+                    self.explainEnterTime = now;   // 有效重试刷新超时计时
+                    SNWriteLog([NSString stringWithFormat:@"商品讲解→未生效，重试点「讲解」第%ld次(%.0f,%.0f)",
+                                (long)self.explainRetry, p.x, p.y]);
+                    self.explainStatus = @"讲解未生效，正在重试";
+                    [self refreshPanelInfo];
+                    return;
+                }
+            }
             self.explainStatus = @"等待讲解成功标志…";
             [self refreshPanelInfo];
             return;
@@ -2118,6 +2216,8 @@ static void SNWriteLog(NSString *line) {
         CGPoint p = CGPointMake(kSNPointOutside.x * size.width, kSNPointOutside.y * size.height);
         [self tapAtPoint:p];
         [self markTap];
+        self.explainRetry = 0;
+        self.explainLastStartTap = nil;
         self.explainFirstDone = YES;   // 本次讲解成功后，后续都按「重复讲解」处理
         NSTimeInterval gap = [self explainGap];
         SNWriteLog([NSString stringWithFormat:@"商品讲解→成功，点空白处收起(%.0f,%.0f)，%.0f 秒后再执行",
@@ -2125,7 +2225,7 @@ static void SNWriteLog(NSString *line) {
         self.explainPhase = 0;
         self.explainEnterTime = nil;
         self.nextExplainDate = [now dateByAddingTimeInterval:gap];
-        self.explainStatus = [NSString stringWithFormat:@"讲解完成，%.0f秒后再执行", gap];
+        self.explainStatus = @"讲解完成 · 等待下次讲解";
         [self refreshPanelInfo];
     }
 }
@@ -2491,7 +2591,8 @@ static void SNWriteLog(NSString *line) {
     // 页面采集模式：以前这里单独 return 把自动运行整个短路（用户开采集后程序就不走了）。
     // 现在改为与自动运行共用同一条 OCR 通路：采集只「顺带记一屏」，绝不 return、绝不抢占，
     // 采集开关开着时自动开播/讲解/下播照常运行，同时每屏都登记进页面图鉴。
-    if (self.fused) return;
+    // 熔断或用户点「■ 停止全部」：只刷浮条，绝不 OCR、绝不点任何东西
+    if (self.fused || self.stoppedByUser) return;
 
     // 测试版：点「一键开播」后延迟到点，启动自适应开播
     if (self.pendingOpenDate && [[NSDate date] timeIntervalSinceDate:self.pendingOpenDate] >= 0) {
@@ -2502,27 +2603,35 @@ static void SNWriteLog(NSString *line) {
     }
 
     BOOL chainActive = self.chain.count > 0;   // 正在执行关播/重开/违规下播链
+    NSDate *now = [NSDate date];
     BOOL dueViolation = !self.lastViolationScan ||
-        [[NSDate date] timeIntervalSinceDate:self.lastViolationScan] >= kSNViolationGap;
+        [now timeIntervalSinceDate:self.lastViolationScan] >= kSNViolationGap;
+    // 空闲时每 30 秒巡检一次系统「电量低」弹窗（只扫中间区，开销极低，避免卡屏）
+    BOOL dueLowScan = !chainActive && !self.adaptiveMode &&
+        (!self.lastLowScanTime || [now timeIntervalSinceDate:self.lastLowScanTime] >= 30.0);
     // 到点：不管是「到下播时间」还是「到循环重开时间」，都要全屏 OCR 执行动作
-    BOOL dueFire = self.nextFireDate && [[NSDate date] timeIntervalSinceDate:self.nextFireDate] >= 0;
-    // 讲解：正在执行讲解子流程，或到了每小时讲解时刻（仅在直播中、非下播链时）
+    BOOL dueFire = self.nextFireDate && [now timeIntervalSinceDate:self.nextFireDate] >= 0;
+    // 讲解：正在执行讲解子流程，或到了随机讲解时刻（仅在直播中、非下播链时）
     BOOL explainActive = self.explainPhase > 0;
     BOOL dueExplain = !chainActive && !self.adaptiveMode &&
-        self.nextExplainDate && [[NSDate date] timeIntervalSinceDate:self.nextExplainDate] >= 0;
+        self.nextExplainDate && [now timeIntervalSinceDate:self.nextExplainDate] >= 0;
 
-    // 平时：没到违规检测时间、没到开关播时间、也没讲解任务、也没开采集 → 完全不 OCR，不占资源
-    if (!chainActive && !dueViolation && !dueFire && !explainActive && !dueExplain && !self.collectMode) return;
+    // 平时：没到违规/电量低巡检、没到开关播时间、也没讲解任务、也没开采集 → 完全不 OCR，不占资源
+    if (!chainActive && !dueViolation && !dueLowScan && !dueFire && !explainActive && !dueExplain && !self.collectMode) return;
 
     // 自适应重开 / 商品讲解 / 页面采集时每 2 秒 OCR 一次，避免老 iPhone 连续抓屏卡顿
     if ((self.adaptiveMode || explainActive || self.collectMode) && self.lastScanTime &&
-        [[NSDate date] timeIntervalSinceDate:self.lastScanTime] < 2.0) return;
-    self.lastScanTime = [NSDate date];
+        [now timeIntervalSinceDate:self.lastScanTime] < 2.0) return;
+    self.lastScanTime = now;
 
-    // 只有「空闲 + 违规检测到期 + 没到开关播时间 + 没讲解 + 没开采集」才只扫中间弹窗区；
+    // 只有「空闲 + 违规/电量低巡检到期 + 没到开关播时间 + 没讲解 + 没开采集」才只扫中间弹窗区；
     // 执行链或采集时全屏识别按钮，保证采集能记全每一屏的文字和坐标
-    BOOL centerOnly = (!chainActive && !dueFire && !explainActive && !dueExplain && dueViolation && !self.collectMode);
-    if (centerOnly) self.lastViolationScan = [NSDate date];
+    BOOL centerOnly = (!chainActive && !dueFire && !explainActive && !dueExplain && !self.collectMode &&
+                       (dueViolation || dueLowScan));
+    if (centerOnly) {
+        if (dueViolation) self.lastViolationScan = now;
+        if (dueLowScan) self.lastLowScanTime = now;
+    }
 
     self.scanning = YES;
     @autoreleasepool {
@@ -2618,7 +2727,36 @@ static void SNWriteLog(NSString *line) {
 }
 
 - (void)handleItems:(NSArray<NSDictionary *> *)items text:(NSString *)joined size:(CGSize)size {
-    if (self.fused) return;   // 熔断后什么都不做
+    if (self.fused || self.stoppedByUser) return;   // 熔断或手动停止后什么都不做
+
+    // 0) 系统「电量低」弹窗：不点确定会卡住整个屏幕，导致后面所有自动操作失效。
+    //    最高优先级识别，点弹窗里的「确定」关掉它（带 6 秒节流防连点）。
+    if ([self text:joined containsAny:SNLowBatteryWords()]) {
+        if (self.lastLowBatteryTime &&
+            [[NSDate date] timeIntervalSinceDate:self.lastLowBatteryTime] < 6.0) return;
+        self.lastLowBatteryTime = [NSDate date];
+        BOOL tapped = NO;
+        for (NSString *cw in SNConfirmWords()) {
+            CGPoint p;
+            if ([self items:items hitKeyword:cw size:size tapX:0.5 minY:0 point:&p]) {
+                [self tapAtPoint:p];
+                [self markTap];
+                tapped = YES;
+                SNWriteLog([NSString stringWithFormat:@"【电量低提示】点「%@」关闭系统弹窗 (%.0f,%.0f)，避免卡屏", cw, p.x, p.y]);
+                break;
+            }
+        }
+        if (!tapped) {
+            CGPoint p;
+            if ([self hitCloseSymbol:items size:size point:&p]) {
+                [self tapAtPoint:p];
+                [self markTap];
+                SNWriteLog([NSString stringWithFormat:@"【电量低提示】未找到确定，点X关闭 (%.0f,%.0f)", p.x, p.y]);
+            }
+        }
+        [self refreshPanelInfo];
+        return;
+    }
 
     // 1) 违规检测（最高优先级）：15 分钟低频 + 只扫中间弹窗区，命中即立即处理
     if ([self text:joined containsAny:SNViolationWords()]) {
@@ -2735,9 +2873,7 @@ static void SNWriteLog(NSString *line) {
         // 下播完成 → 清讲解状态，循环次数减 1，若还有次数则等（测试版 30 秒 / 正式版 1~5 分）再开播
         [self resetExplainState];
         if (self.loopLeft > 0) {
-            self.loopLeft -= 1;
-            [NSUserDefaults.standardUserDefaults setInteger:self.loopLeft forKey:kSNLoopLeftKey];
-            [NSUserDefaults.standardUserDefaults synchronize];
+            self.loopLeft -= 1;   // 仅本次运行内递减，不写盘；重开软件自动回到 99 次
         }
         if (self.loopLeft <= 0) {
             self.nextIsClose = NO;
