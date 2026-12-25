@@ -199,6 +199,7 @@ static void SNWriteLog(NSString *line) {
 @property (nonatomic, strong) UIButton *logBtn;            // 面板「查看日志」按钮
 @property (nonatomic, strong) UIView   *logPanel;          // 日志查看窗口（可滚动）
 @property (nonatomic, strong) UITextView *logTextView;     // 日志文本
+@property (nonatomic, copy)   NSString *lastShownLogLine;  // 日志窗口自动刷新：上次显示的最后一行
 @property (nonatomic, strong) NSDate  *lastAdaptiveTapTime; // 自适应：上次真实点击时刻（卡住看门狗）
 @property (nonatomic, assign) NSInteger stuckRecoverCount;  // 连续卡住自动退回次数
 + (instancetype)shared;
@@ -677,6 +678,8 @@ static void SNWriteLog(NSString *line) {
         NSRange bottom = NSMakeRange(self.logTextView.text.length - 1, 1);
         [self.logTextView scrollRangeToVisible:bottom];
     }
+    NSMutableArray *ring = SNLogRing();
+    @synchronized (ring) { self.lastShownLogLine = ring.lastObject; }
 }
 
 - (void)clearLogPanel {
@@ -1604,6 +1607,15 @@ static void SNWriteLog(NSString *line) {
 
 - (void)scanOnce {
     if (self.scanning) return;   // 上一轮没跑完，直接跳过，绝不堆积
+    // 日志窗口开着时，只要有新日志就自动滚动显示（无需手动点刷新，方便直接截图发我）
+    if (self.logPanel && !self.logPanel.hidden) {
+        NSMutableArray *ring = SNLogRing();
+        NSString *newest = nil;
+        @synchronized (ring) { newest = ring.lastObject; }
+        if (newest && ![newest isEqualToString:self.lastShownLogLine]) {
+            [self refreshLogPanel];
+        }
+    }
     // 每次心跳只刷新浮条倒计时（纯 UI，不抓屏不 OCR，几乎零开销）
     [self updateOverlayWithText:nil];
     if (self.fused) return;
