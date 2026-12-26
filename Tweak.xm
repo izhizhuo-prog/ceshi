@@ -204,6 +204,13 @@ static BOOL SNClassOverridesTouches(Class cls) {
 // ===== 时间开关：YES=测试版时间（10秒开播/115分下播/30秒重开/开播点一次讲解+之后每30分），NO=正式版时间（3小时40~49分下播/1~3分重开/讲解30~60分）=====
 // v1228：正式版全部功能（停止全部/低电量自动确定/点开播关面板/讲解未生效自动重试/兜底找<或X/重开软件回到99次）照常生效，
 //        仅把 kSNTestMode 设 YES 用测试版时间连测几十次；测稳定后把这一行改回 NO 即为正式版时间，其余无需改动。
+// v1233：TikTok「直播旅程/恭喜完成进度」正向成就弹窗误判修复——
+//        1927 全天日志证实：成就弹窗含「开播 25 次且无任何违规行为」，因带「违规」二字
+//        被违规词表误命中 → 93 次【检测到违规】里 91 次误判、误熔断 5 次；
+//        且弹窗挡在起步区左上无 X、迷路强制退回只点 (27,76) 点不掉 →【迷路自愈】刷屏 756 次。
+//        修法：违规检测前先识别成就弹窗（含成就特征词且无真违规强词），直接点底部「关闭」清掉，
+//        绝不判违规、不触发熔断/迷路自愈；真违规强词(直播视频违规/已强制处罚/所有直播商品下架等)
+//        仍照常立即下播熔断。
 // v1232：①违规词表补全「限流/封禁/被停用/重制内容/预录制/抄袭内容/直播营收准则/处罚」——
 //        修 2241/2252「送礼物功能被封禁，且直播被限流」弹窗 46 秒无反应、不自动下播；
 //        ②「点企业/商店」改按 OCR 动态定位「商店/企业」按钮坐标（y 会在 0.551~0.632 间漂移），
@@ -273,6 +280,19 @@ static NSArray<NSString *> *SNViolationWords(void) {
              @"直播营收准则", @"处罚", @"已被封禁", @"功能被封禁",
              @"violation", @"policy", @"violated", @"canceled", @"cancelled",
              @"restricted", @"banned", @"suspended"];
+}
+// v1233：TikTok 正向「直播成就/进度」弹窗特征词（含「开播 25 次且无任何违规行为」，
+//        不是违规，出现即点底部「关闭」而非熔断）。与 SNViolationWords 的「违规」区分开。
+static NSArray<NSString *> *SNAchievementWords(void) {
+    return @[@"直播旅程", @"恭喜完成进度", @"累计直播", @"无任何违规行为",
+             @"直播成就", @"任务进度", @"STAGE", @"LIVE Journey", @"Milestone"];
+}
+// v1233：真违规强特征词——即使同屏混有成就词，出现这些也必须先按违规下播熔断，
+//        绝不能被成就弹窗分支吞掉（真违规弹窗不含成就词，这条是双保险）。
+static NSArray<NSString *> *SNStrongViolationWords(void) {
+    return @[@"直播视频违规", @"直播违规", @"已强制处罚", @"所有直播商品下架",
+             @"直播被限流", @"预先录制的内容", @"送礼物功能被封禁", @"直播警告",
+             @"降低直播曝光", @"违规行为提出申诉", @"该直播已被", @"被强制结束"];
 }
 // 「已被取消」类（点确定后系统已自动下播，不用再点下播）—— 中/英/泰三语
 static NSArray<NSString *> *SNCancelledWords(void) {
@@ -406,6 +426,7 @@ static void SNWriteLog(NSString *line) {
 @property (nonatomic, strong) NSDate  *lastLowScanTime;    // 上次空闲低电量弹窗巡检时刻
 @property (nonatomic, assign) NSInteger lastBatteryBucket; // v1231：上次电量档位（20/10/5%，检测跨档弹出的系统低电量弹窗）
 @property (nonatomic, strong) NSDate  *lastSysLowCloseTime;// v1231：上次点系统低电量弹窗「关闭」时刻（节流）
+@property (nonatomic, strong) NSDate  *lastAchieveCloseTime;// v1233：上次点成就弹窗「关闭」时刻（节流防连点）
 @property (nonatomic, assign) BOOL     scanning;         // 防重入：上一轮 OCR 没完不启动下一轮
 @property (nonatomic, weak)   UIWindow *hostWindow;       // 挂载浮层的主窗口（弱引用）
 @property (nonatomic, strong) UIButton *iconBtn;          // 收起态常驻倒计时浮条（显示距下次开播/下播倒计时，点开面板）
@@ -517,7 +538,7 @@ static void SNWriteLog(NSString *line) {
                                                userInfo:nil repeats:YES];
     NSInteger dylibCnt = SNSimnoteDylibCount();
     BOOL hidOK = SNInitHIDSymbols();
-    SNWriteLog([NSString stringWithFormat:@"【v1232 正式版全套功能·当前用测试版时间连测】HID真实触摸+讲解未生效自动重试+迷路强制退回主页(回到首页即点+重走)+系统级电量不足弹窗自动点关闭+停止全部 全部已启用；时间：10 秒开播 / 115 分钟(1小时55分)下播 / 下播后 30 秒循环重开 / 开播点一次讲解+之后每 30 分钟讲解 / 每 15 分钟查违规，共 %ld 次，点「一键开播」开始(自动关面板)——测稳定后把 kSNTestMode 改回 NO 即切正式版时间%@",
+    SNWriteLog([NSString stringWithFormat:@"【v1233 正式版全套功能·当前用测试版时间连测】HID真实触摸+讲解未生效自动重试+迷路强制退回主页(回到首页即点+重走)+系统级电量不足弹窗自动点关闭+直播成就弹窗自动点关闭不误熔断+停止全部 全部已启用；时间：10 秒开播 / 115 分钟(1小时55分)下播 / 下播后 30 秒循环重开 / 开播点一次讲解+之后每 30 分钟讲解 / 每 15 分钟查违规，共 %ld 次，点「一键开播」开始(自动关面板)——测稳定后把 kSNTestMode 改回 NO 即切正式版时间%@",
                 (long)self.loopLeft, self.fused ? @"（当前已熔断）" : @""]);
     SNWriteLog(hidOK
         ? @"【HID真实触摸通道就绪】点击改用系统级 IOHIDEvent，iOS 自行生成真实 UITouch，可过 Lynx 底层校验；每步点击会打「HID真实触摸已发」"
@@ -579,7 +600,7 @@ static void SNWriteLog(NSString *line) {
     // 左上角标题（带版本号水印，方便肉眼确认装的是不是最新版）
     UILabel *title = [[UILabel alloc] init];
     title.tag = 100;
-    title.text = @"一键开播 · 定时下播  v1232（正式功能·测试时间）";
+    title.text = @"一键开播 · 定时下播  v1233（正式功能·测试时间）";
     title.font = [UIFont boldSystemFontOfSize:14];
     title.textColor = [UIColor colorWithRed:0.35 green:0.38 blue:0.44 alpha:1];
     [panel addSubview:title];
@@ -1389,8 +1410,8 @@ static void SNWriteLog(NSString *line) {
     // 用户不用发日志、看一眼右上角就能确认是否只剩 1 份新版在运行。
     NSInteger dc = SNSimnoteDylibCount();
     NSString *prefix = dc > 1
-        ? [NSString stringWithFormat:@"⚠%ld份 v1232 ", (long)dc]
-        : @"v1232 ";
+        ? [NSString stringWithFormat:@"⚠%ld份 v1233 ", (long)dc]
+        : @"v1233 ";
     NSString *txt = [prefix stringByAppendingString:[self miniStatusText]];
     if (![txt isEqualToString:[self.iconBtn titleForState:UIControlStateNormal]]) {
         [self.iconBtn setTitle:txt forState:UIControlStateNormal];
@@ -2870,6 +2891,28 @@ static void SNWriteLog(NSString *line) {
                 SNWriteLog([NSString stringWithFormat:@"【电量低提示】未找到确定，点X关闭 (%.0f,%.0f)", p.x, p.y]);
             }
         }
+        [self refreshPanelInfo];
+        return;
+    }
+
+    // 0.5) v1233 TikTok 正向「直播旅程/恭喜完成进度」成就弹窗（非违规，最高优先级拦在违规检测前）：
+    //      弹窗含「开播 25 次且无任何违规行为」，带「违规」二字会被违规词表误命中而误熔断；
+    //      且挡在起步区左上无 X、迷路强制退回只点 (27,76) 点不掉 → 迷路自愈疯狂刷屏。
+    //      命中成就特征且不含真违规强词时，直接点底部「关闭」清掉弹窗，绝不判违规/熔断/迷路。
+    if ([self text:joined containsAny:SNAchievementWords()] &&
+        ![self text:joined containsAny:SNStrongViolationWords()]) {
+        if (self.lastAchieveCloseTime &&
+            [[NSDate date] timeIntervalSinceDate:self.lastAchieveCloseTime] < 6.0) return;
+        self.lastAchieveCloseTime = [NSDate date];
+        CGPoint p = CGPointZero;
+        BOOL hit = [self items:items hitKeyword:@[@"关闭", @"Close", @"ปิด", @"ปิดหน้าต่าง"]
+                          size:size tapX:0.5 minY:0.75 maxY:1.0 point:&p];
+        if (!hit) p = CGPointMake(0.50 * size.width, 0.91 * size.height);
+        [self tapAtPoint:p];
+        [self markTap];
+        self.lastGoodStageTime = [NSDate date];  // 成就弹窗属正常流程，别让迷路看门狗误判
+        SNWriteLog([NSString stringWithFormat:@"【成就弹窗·非违规】点底部「关闭」(%.0f,%.0f)清掉，不触发违规熔断/迷路自愈｜%@",
+                    p.x, p.y, joined]);
         [self refreshPanelInfo];
         return;
     }
