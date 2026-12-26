@@ -204,6 +204,14 @@ static BOOL SNClassOverridesTouches(Class cls) {
 // ===== 时间开关：YES=测试版时间（10秒开播/115分下播/30秒重开/开播点一次讲解+之后每30分），NO=正式版时间（3小时40~49分下播/1~3分重开/讲解30~60分）=====
 // v1228：正式版全部功能（停止全部/低电量自动确定/点开播关面板/讲解未生效自动重试/兜底找<或X/重开软件回到99次）照常生效，
 //        仅把 kSNTestMode 设 YES 用测试版时间连测几十次；测稳定后把这一行改回 NO 即为正式版时间，其余无需改动。
+// v1234：0042 日志（v1233 跑 5 小时）暴露三处新卡点，全部修复——
+//        ①「直播中心」总结页也含「直播旅程」，被成就弹窗分支误当成成就弹窗连点底部「关闭」
+//          (0.50,0.91) 四次无效 → 收窄成就词表 + 加总结页排除词 + 必须 OCR 命中「关闭」才点(不兜底)；
+//        ②「点企业」时 OCR 把「商店」拆成「商」「店」，回退点 (0.86,0.60) 误点进「直播推广/
+//          付款中」付费投流页，卡 40 分钟且有误扣费风险 → tapKeyword 补「商/店」单字、
+//          forbidWhen 排除付费页词、兜底点上移 (0.86,0.55)，并新增 0.4 付费推广页紧急退回分支；
+//        ③下播后「关闭总结页」等待 15 分钟系锁屏/后台挂起致 timer 停摆（00:19:14~00:33:30 日志中断），
+//          非代码逻辑问题，v1234 排除总结页误判后下播链可正常推进。
 // v1233：TikTok「直播旅程/恭喜完成进度」正向成就弹窗误判修复——
 //        1927 全天日志证实：成就弹窗含「开播 25 次且无任何违规行为」，因带「违规」二字
 //        被违规词表误命中 → 93 次【检测到违规】里 91 次误判、误熔断 5 次；
@@ -281,11 +289,26 @@ static NSArray<NSString *> *SNViolationWords(void) {
              @"violation", @"policy", @"violated", @"canceled", @"cancelled",
              @"restricted", @"banned", @"suspended"];
 }
-// v1233：TikTok 正向「直播成就/进度」弹窗特征词（含「开播 25 次且无任何违规行为」，
+// v1233/v1234：TikTok 正向「直播成就/进度」弹窗特征词（含「开播 25 次且无任何违规行为」，
 //        不是违规，出现即点底部「关闭」而非熔断）。与 SNViolationWords 的「违规」区分开。
+// v1234：去掉过宽的「直播旅程/任务进度/STAGE」——下播后的「直播中心」总结页也含「直播旅程」，
+//        会被误当成成就弹窗连点底部「关闭」(0.50,0.91) 而总结页底部根本没有该按钮。
 static NSArray<NSString *> *SNAchievementWords(void) {
-    return @[@"直播旅程", @"恭喜完成进度", @"累计直播", @"无任何违规行为",
-             @"直播成就", @"任务进度", @"STAGE", @"LIVE Journey", @"Milestone"];
+    return @[@"恭喜完成进度", @"累计直播", @"无任何违规行为", @"开播 25 次",
+             @"开播25次", @"直播成就", @"LIVE Journey", @"Milestone"];
+}
+// v1234：直播中心总结页特征词——出现这些就不是成就弹窗，绝不能走成就弹窗的底部「关闭」分支
+static NSArray<NSString *> *SNLiveCenterSummaryWords(void) {
+    return @[@"直播中心", @"归因 GMV", @"归因成交件数", @"直播数据分析", @"渐进式直播奖励",
+             @"直播曝光次数", @"浏览量", @"新粉数", @"太棒了", @"速通卡", @"最高观看时长"];
+}
+// v1234：误进「直播推广 / 付费投流」页特征词（含「付款中」危险信号）——出现即点左上 X 紧急退回，
+//        绝不点「开始/付款/继续」，避免误扣费、更不会卡死 40 分钟。
+static NSArray<NSString *> *SNPromotionPageWords(void) {
+    return @[@"直播推广", @"设置预算和期限", @"查看价格明细", @"自定义推广",
+             @"选择目标", @"更多直播受众", @"更多商品购买", @"服务条款已更新",
+             @"付款中", @"获取价值最高", @"Place an order to unlock a reward",
+             @"LIVE Promotion", @"Promote"];
 }
 // v1233：真违规强特征词——即使同屏混有成就词，出现这些也必须先按违规下播熔断，
 //        绝不能被成就弹窗分支吞掉（真违规弹窗不含成就词，这条是双保险）。
@@ -427,6 +450,7 @@ static void SNWriteLog(NSString *line) {
 @property (nonatomic, assign) NSInteger lastBatteryBucket; // v1231：上次电量档位（20/10/5%，检测跨档弹出的系统低电量弹窗）
 @property (nonatomic, strong) NSDate  *lastSysLowCloseTime;// v1231：上次点系统低电量弹窗「关闭」时刻（节流）
 @property (nonatomic, strong) NSDate  *lastAchieveCloseTime;// v1233：上次点成就弹窗「关闭」时刻（节流防连点）
+@property (nonatomic, strong) NSDate  *lastPromoExitTime;// v1234：上次点付费推广页左上X退回时刻（节流防连点）
 @property (nonatomic, assign) BOOL     scanning;         // 防重入：上一轮 OCR 没完不启动下一轮
 @property (nonatomic, weak)   UIWindow *hostWindow;       // 挂载浮层的主窗口（弱引用）
 @property (nonatomic, strong) UIButton *iconBtn;          // 收起态常驻倒计时浮条（显示距下次开播/下播倒计时，点开面板）
@@ -538,7 +562,7 @@ static void SNWriteLog(NSString *line) {
                                                userInfo:nil repeats:YES];
     NSInteger dylibCnt = SNSimnoteDylibCount();
     BOOL hidOK = SNInitHIDSymbols();
-    SNWriteLog([NSString stringWithFormat:@"【v1233 正式版全套功能·当前用测试版时间连测】HID真实触摸+讲解未生效自动重试+迷路强制退回主页(回到首页即点+重走)+系统级电量不足弹窗自动点关闭+直播成就弹窗自动点关闭不误熔断+停止全部 全部已启用；时间：10 秒开播 / 115 分钟(1小时55分)下播 / 下播后 30 秒循环重开 / 开播点一次讲解+之后每 30 分钟讲解 / 每 15 分钟查违规，共 %ld 次，点「一键开播」开始(自动关面板)——测稳定后把 kSNTestMode 改回 NO 即切正式版时间%@",
+    SNWriteLog([NSString stringWithFormat:@"【v1234 正式版全套功能·当前用测试版时间连测】HID真实触摸+讲解未生效自动重试+迷路强制退回主页(回到首页即点+重走)+系统级电量不足弹窗自动点关闭+直播成就弹窗自动点关闭不误熔断+误进付费推广页紧急退回+停止全部 全部已启用；时间：10 秒开播 / 115 分钟(1小时55分)下播 / 下播后 30 秒循环重开 / 开播点一次讲解+之后每 30 分钟讲解 / 每 15 分钟查违规，共 %ld 次，点「一键开播」开始(自动关面板)——测稳定后把 kSNTestMode 改回 NO 即切正式版时间%@",
                 (long)self.loopLeft, self.fused ? @"（当前已熔断）" : @""]);
     SNWriteLog(hidOK
         ? @"【HID真实触摸通道就绪】点击改用系统级 IOHIDEvent，iOS 自行生成真实 UITouch，可过 Lynx 底层校验；每步点击会打「HID真实触摸已发」"
@@ -600,7 +624,7 @@ static void SNWriteLog(NSString *line) {
     // 左上角标题（带版本号水印，方便肉眼确认装的是不是最新版）
     UILabel *title = [[UILabel alloc] init];
     title.tag = 100;
-    title.text = @"一键开播 · 定时下播  v1233（正式功能·测试时间）";
+    title.text = @"一键开播 · 定时下播  v1234（正式功能·测试时间）";
     title.font = [UIFont boldSystemFontOfSize:14];
     title.textColor = [UIColor colorWithRed:0.35 green:0.38 blue:0.44 alpha:1];
     [panel addSubview:title];
@@ -1410,8 +1434,8 @@ static void SNWriteLog(NSString *line) {
     // 用户不用发日志、看一眼右上角就能确认是否只剩 1 份新版在运行。
     NSInteger dc = SNSimnoteDylibCount();
     NSString *prefix = dc > 1
-        ? [NSString stringWithFormat:@"⚠%ld份 v1233 ", (long)dc]
-        : @"v1233 ";
+        ? [NSString stringWithFormat:@"⚠%ld份 v1234 ", (long)dc]
+        : @"v1234 ";
     NSString *txt = [prefix stringByAppendingString:[self miniStatusText]];
     if (![txt isEqualToString:[self.iconBtn titleForState:UIControlStateNormal]]) {
         [self.iconBtn setTitle:txt forState:UIControlStateNormal];
@@ -1682,12 +1706,18 @@ static void SNWriteLog(NSString *line) {
         //        OCR 没认出时才回退固定兜底点 (0.86,0.60)（0.55 与 0.632 的中点）。
         //        when 用开播准备页的稳定特征词（翻转/美颜/特效/添加标题/直播目标等），
         //        排除企业抽屉页(TikTok Shop/添加游戏)、主首页(商城/推荐/首页)与已加商品状态。
+        // v1234：0042 日志证实 21:41:37 OCR 把「商店」拆成单字「商」「店」，tapKeyword 未命中整词
+        //        而回退到 (0.86,0.60)，恰点到旁边的「推/直播推广」入口误进付费投流页(出现"付款中")。
+        //        修法：①tapKeyword 补「商」「店」单字（hitKeyword 命中即取该单字框，正好是商店图标），
+        //        ②forbidWhen 排除付费推广页特征词，③兜底坐标从 (0.86,0.60) 上移到 (0.86,0.55)
+        //        （0.551 实测位，避开 y 更低的「推」入口；命中整词/单字时不走兜底）。
         @{ @"name": @"点企业", @"tag": @"enterprise", @"cooldown": @6,
            @"when": @[@"企业", @"企", @"合作伙伴", @"翻转", @"美颜", @"特效", @"添加标题", @"直播目标", @"LIVE Manager"],
-           @"forbidWhen": @[@"TikTok Shop", @"添加游戏", @"商城", @"推荐", @"收件箱", @"你的商店"],
+           @"forbidWhen": @[@"TikTok Shop", @"添加游戏", @"商城", @"推荐", @"收件箱", @"你的商店",
+                            @"直播推广", @"设置预算和期限", @"付款中", @"服务条款已更新"],
            @"forbidFlag": @"goodsAdded",
-           @"tapKeyword": @[@"商店", @"企业"], @"tapX": @0.5, @"minY": @0.45, @"maxY": @0.72,
-           @"tapPoint": [NSValue valueWithCGPoint:CGPointMake(0.86, 0.60)] },
+           @"tapKeyword": @[@"商店", @"企业", @"商", @"店"], @"tapX": @0.5, @"minY": @0.45, @"maxY": @0.72,
+           @"tapPoint": [NSValue valueWithCGPoint:CGPointMake(0.86, 0.55)] },
 
         // 7) 「选择直播商品 / 一口价」页：商品卡没序号 1 2 3 4 = 没添加成功 → 点「添加商品」(含重新添加)
         @{ @"name": @"无商品→点添加商品", @"tag": @"choose_add", @"cooldown": @6,
@@ -2895,19 +2925,44 @@ static void SNWriteLog(NSString *line) {
         return;
     }
 
-    // 0.5) v1233 TikTok 正向「直播旅程/恭喜完成进度」成就弹窗（非违规，最高优先级拦在违规检测前）：
+    // 0.4) v1234 误进「直播推广 / 付费投流」页紧急退回（最高优先级，防止误扣费+卡死）：
+    //      0042 日志证实 21:41:37「商店」被 OCR 拆成「商」「店」，点企业回退点 (0.86,0.60)
+    //      点进了「直播推广 / 设置预算和期限 / 付款中」付费页，卡 40 分钟且出现「付款中」危险信号。
+    //      命中付费页特征词时，只点左上 X/返回退回，绝不点「开始/付款/继续」，并清状态重走。
+    if ([self text:joined containsAny:SNPromotionPageWords()]) {
+        if (self.lastPromoExitTime &&
+            [[NSDate date] timeIntervalSinceDate:self.lastPromoExitTime] < 6.0) return;
+        self.lastPromoExitTime = [NSDate date];
+        CGPoint p = CGPointZero;
+        BOOL hit = [self hitCloseSymbol:items size:size point:&p];
+        if (!hit) p = CGPointMake(kSNPointCloseX.x * size.width, kSNPointCloseX.y * size.height);
+        [self tapAtPoint:p];
+        [self markTap];
+        // 误进付费页属于迷路：清掉规则冷却与进度标记，下一轮重新起步
+        self.ruleLastRun = [NSMutableDictionary dictionary];
+        self.lastGoodStageTime = [NSDate date];
+        SNWriteLog([NSString stringWithFormat:@"【误进付费推广页·紧急退回】点左上X/返回(%.0f,%.0f)并清状态重走，不点开始/付款｜%@",
+                    p.x, p.y, joined]);
+        [self refreshPanelInfo];
+        return;
+    }
+
+    // 0.5) v1233/v1234 TikTok 正向「恭喜完成进度」成就弹窗（非违规，最高优先级拦在违规检测前）：
     //      弹窗含「开播 25 次且无任何违规行为」，带「违规」二字会被违规词表误命中而误熔断；
     //      且挡在起步区左上无 X、迷路强制退回只点 (27,76) 点不掉 → 迷路自愈疯狂刷屏。
-    //      命中成就特征且不含真违规强词时，直接点底部「关闭」清掉弹窗，绝不判违规/熔断/迷路。
+    //      命中成就特征且不含真违规强词、也不含「直播中心」总结页特征时，点底部「关闭」清掉弹窗。
+    //      v1234：必须 OCR 真的命中底部「关闭」按钮才点，找不到就不点（不再兜底点 (0.50,0.91)，
+    //      否则会把「直播中心」总结页误当成成就弹窗连点无效坐标）。
     if ([self text:joined containsAny:SNAchievementWords()] &&
-        ![self text:joined containsAny:SNStrongViolationWords()]) {
+        ![self text:joined containsAny:SNStrongViolationWords()] &&
+        ![self text:joined containsAny:SNLiveCenterSummaryWords()]) {
         if (self.lastAchieveCloseTime &&
             [[NSDate date] timeIntervalSinceDate:self.lastAchieveCloseTime] < 6.0) return;
-        self.lastAchieveCloseTime = [NSDate date];
         CGPoint p = CGPointZero;
         BOOL hit = [self items:items hitKeyword:@[@"关闭", @"Close", @"ปิด", @"ปิดหน้าต่าง"]
                           size:size tapX:0.5 minY:0.75 maxY:1.0 point:&p];
-        if (!hit) p = CGPointMake(0.50 * size.width, 0.91 * size.height);
+        if (!hit) return;   // 没有明确的底部「关闭」按钮，不误点，交给其它规则处理
+        self.lastAchieveCloseTime = [NSDate date];
         [self tapAtPoint:p];
         [self markTap];
         self.lastGoodStageTime = [NSDate date];  // 成就弹窗属正常流程，别让迷路看门狗误判
