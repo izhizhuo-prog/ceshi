@@ -238,7 +238,7 @@ static BOOL SNLocalDetectSliderGap(UIImage *img,
     CGImageRef cg = small.CGImage;
     if (!cg) return NO;
     NSData *data = (__bridge_transfer NSData *)CGDataProviderCopyData(CGImageGetDataProvider(cg));
-    const unsigned char *px = data.bytes;
+    const unsigned char *px = (const unsigned char *)data.bytes;
     size_t bpr = CGImageGetBytesPerRow(cg);
     size_t bpp = CGImageGetBitsPerPixel(cg) / 8;
     int W = (int)CGImageGetWidth(cg);
