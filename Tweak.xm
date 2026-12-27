@@ -153,6 +153,188 @@ static BOOL SNPostHIDDigitizerEvent(SNHIDEventRef ev, UIWindow *win) {
     return YES;
 }
 
+// ============================================================
+//  v1236 滑块验证码：拟人 HID 滑动 + 纯本地缺口识别
+//  算法移植自「TK滑块助手 V1.6.6」的 js/sw.js（贝塞尔曲线 + 正弦速度
+//  + 手指微颤 + 惯性过头回正），缺口识别改为纯本地像素分析，不联网、不需卡密。
+// ============================================================
+
+// 滑动专用的固定手指 ID 帧：整段拖动 fingerID 恒定，让 iOS 识别为同一根手指连续移动。
+// 与 SNCreateHIDDigitizerEvent 的区别：不每帧递增 cid（否则会被当成多指/独立点击）。
+static SNHIDEventRef SNCreateHIDSliderEvent(CGPoint pt, BOOL isTouch, uint32_t fingerID) {
+    uint64_t ts = mach_absolute_time();
+    uint32_t parentMask = SN_HID_MASK_TOUCH;
+    uint32_t fingerMask = SN_HID_MASK_TOUCH | SN_HID_MASK_RANGE;
+    unsigned char isRange = isTouch ? 1 : 0;
+    SNHIDEventRef parent = snHIDCreateDigitizerEvent(
+        kCFAllocatorDefault, ts, 2, 0, 0, parentMask, 0,
+        0, 0, 0, 0, 0, 0, isTouch ? 1 : 0, 0);
+    if (!parent) return NULL;
+    snHIDSetIntegerValue(parent, SN_HID_FIELD_IS_DISPLAY_INTEGRATED, 1);
+    SNHIDEventRef child = snHIDCreateDigitizerFingerEvent(
+        kCFAllocatorDefault, ts, fingerID, 2, fingerMask,
+        pt.x, pt.y, 0, 0, 0, isRange, isTouch ? 1 : 0, 0);
+    if (!child) { CFRelease(parent); return NULL; }
+    snHIDSetFloatValue(child, SN_HID_FIELD_MAJOR_RADIUS, 0.04f);
+    snHIDSetFloatValue(child, SN_HID_FIELD_MINOR_RADIUS, 0.04f);
+    snHIDAppendEvent(parent, child);
+    CFRelease(child);
+    return parent;
+}
+
+// de Casteljau 贝塞尔曲线取点（控制点 n<=8，移植自 js/sw.js calculateBezier）
+static CGPoint SNBezierPoint(CGFloat t, const CGPoint pts[], int n) {
+    CGPoint tmp[8];
+    int m = n > 8 ? 8 : n;
+    for (int i = 0; i < m; i++) tmp[i] = pts[i];
+    for (int r = m - 1; r > 0; r--) {
+        for (int j = 0; j < r; j++) {
+            tmp[j].x += (tmp[j + 1].x - tmp[j].x) * t;
+            tmp[j].y += (tmp[j + 1].y - tmp[j].y) * t;
+        }
+    }
+    return tmp[0];
+}
+
+// 正弦速度分配：中部快、两端慢（移植自 js/sw.js splitNumber）
+static void SNSliderDelays(int steps, int totalMs, int outMs[]) {
+    if (steps <= 0) return;
+    double w[128]; double sum = 0;
+    for (int i = 0; i < steps && i < 128; i++) {
+        double t = (steps > 1) ? ((double)i / (steps - 1)) * 3.141592653589793 : 0;
+        double sv = sin(t);
+        if (sv < 0.15) sv = 0.15;
+        w[i] = 1.0 / sv;
+        sum += w[i];
+    }
+    double factor = totalMs / (sum > 0 ? sum : 1);
+    for (int i = 0; i < steps && i < 128; i++) {
+        int d = (int)(w[i] * factor);
+        outMs[i] = d < 8 ? 8 : d;
+    }
+}
+
+// 纯本地滑块缺口检测（无需模板/联网/卡密）：
+// 把抓屏缩放到 360 宽，在中部带（y 0.40~0.78）计算每列垂直边缘强度，
+// 缺口左右边界形成一对竖直边缘峰，且凹槽内部比两侧更暗；据此定位缺口中心。
+// 滑块起点取同一水平行左侧的滑块按钮中心（若找不到则取轨道左侧 12% 处）。
+// 所有输出为 UIKit 逻辑坐标（原点左上，单位 points）。
+static BOOL SNLocalDetectSliderGap(UIImage *img,
+                                    CGPoint *outSlider, CGPoint *outGap,
+                                    CGFloat *outConfidence, NSString **outDiag) {
+    if (!img) return NO;
+    CGFloat sw = img.size.width, sh = img.size.height;
+    if (sw < 100 || sh < 100) return NO;
+    CGFloat tw = 360.0;
+    CGFloat sc = tw / sw;
+    CGFloat th = sh * sc;
+    UIGraphicsImageRendererFormat *fmt = [UIGraphicsImageRendererFormat defaultFormat];
+    fmt.scale = 1.0;
+    fmt.opaque = YES;
+    UIImage *small = [[[UIGraphicsImageRenderer alloc] initWithSize:CGSizeMake(tw, th) format:fmt]
+                      imageWithActions:^(UIGraphicsImageRendererContext *ctx) {
+        [img drawInRect:CGRectMake(0, 0, tw, th)];
+    }];
+    CGImageRef cg = small.CGImage;
+    if (!cg) return NO;
+    NSData *data = (__bridge_transfer NSData *)CGDataProviderCopyData(CGImageGetDataProvider(cg));
+    const unsigned char *px = data.bytes;
+    size_t bpr = CGImageGetBytesPerRow(cg);
+    size_t bpp = CGImageGetBitsPerPixel(cg) / 8;
+    int W = (int)CGImageGetWidth(cg);
+    int H = (int)CGImageGetHeight(cg);
+    if (bpp < 3 || W < 100 || H < 100) return NO;
+
+    int y0 = (int)(H * 0.40), y1 = (int)(H * 0.78);
+    if (y1 > H - 2) y1 = H - 2;
+    // 灰度缓冲用堆分配（iOS 后台线程栈仅 ~512KB，栈上放 1.4MB 会直接爆栈崩溃）
+    int *gray = (int *)malloc((size_t)W * (size_t)H * sizeof(int));
+    if (!gray) return NO;
+    for (int y = y0 - 1; y <= y1; y++) {
+        for (int x = 0; x < W; x++) {
+            const unsigned char *p = px + y * bpr + x * bpp;
+            gray[y * W + x] = (p[0] * 77 + p[1] * 150 + p[2] * 29) >> 8;
+        }
+    }
+    // 每列垂直边缘总和
+    float edge[400];
+    for (int x = 1; x < W; x++) {
+        float s = 0;
+        for (int y = y0; y <= y1; y++) s += abs(gray[y * W + x] - gray[y * W + x - 1]);
+        edge[x] = s;
+    }
+    // 3 点平滑
+    float sm[400];
+    for (int x = 1; x < W - 1; x++) sm[x] = (edge[x - 1] + edge[x] + edge[x + 1]) / 3.0f;
+    sm[0] = edge[0]; sm[W - 1] = edge[W - 1];
+
+    // 找局部峰（阈值过滤噪声）
+    float peakThr = (y1 - y0) * 6.0f;
+    BOOL isPeak[400]; memset(isPeak, 0, sizeof(isPeak));
+    for (int x = 3; x < W - 3; x++) {
+        if (sm[x] > peakThr && sm[x] >= sm[x-1] && sm[x] >= sm[x+1] &&
+            sm[x] > sm[x-2] && sm[x] > sm[x+2]) isPeak[x] = YES;
+    }
+    // 枚举峰对（间距 22~70，对应缺口块宽度），用「凹槽更暗 + 边缘强度」打分
+    float bestScore = 0;
+    int bestX1 = -1, bestX2 = -1, bestY = (y0 + y1) / 2;
+    for (int x1 = 20; x1 < W - 20; x1++) {
+        if (!isPeak[x1]) continue;
+        for (int x2 = x1 + 22; x2 <= x1 + 70 && x2 < W - 5; x2++) {
+            if (!isPeak[x2]) continue;
+            float inLum = 0, outLum = 0;
+            int cnt = 0, oc = 0;
+            for (int y = y0; y <= y1; y += 2) {
+                for (int x = x1 + 3; x < x2 - 3; x++) { inLum += gray[y * W + x]; cnt++; }
+                for (int x = x1 - 10; x < x1 - 3; x++) { outLum += gray[y * W + x]; oc++; }
+                for (int x = x2 + 3; x < x2 + 10; x++) { outLum += gray[y * W + x]; oc++; }
+            }
+            float inAvg = cnt ? inLum / cnt : 128;
+            float outAvg = oc ? outLum / oc : 128;
+            float darkness = (outAvg - inAvg) / 255.0f;   // 凹槽偏暗为正
+            float score = (sm[x1] + sm[x2]) / (float)(y1 - y0) * (1.0f + darkness * 2.0f);
+            if (score > bestScore) {
+                bestScore = score; bestX1 = x1; bestX2 = x2;
+                // 轨道 Y：在缺口带内找水平边缘最强的行
+                int by = (y0 + y1) / 2; float bs = -1;
+                for (int y = y0; y <= y1; y++) {
+                    float s = 0;
+                    for (int x = x1; x <= x2; x++) s += abs(gray[y * W + x] - gray[(y - 1) * W + x]);
+                    if (s > bs) { bs = s; by = y; }
+                }
+                bestY = by;
+            }
+        }
+    }
+    if (bestX1 < 0 || bestScore < 4.0f) {
+        if (outDiag) *outDiag = [NSString stringWithFormat:@"未找到可靠缺口峰对(最高分%.1f)", bestScore];
+        free(gray);
+        return NO;
+    }
+    CGFloat gapXs = (bestX1 + bestX2) * 0.5f;
+    CGFloat gapYs = bestY;
+    // 滑块起点：同水平行左侧 5%~28% 区找最亮块中心（滑块按钮通常高亮），否则默认 12% 处
+    CGFloat sliderXs = W * 0.12f;
+    float bestBright = -1;
+    int sx0 = (int)(W * 0.05), sx1 = (int)(W * 0.28);
+    for (int x = sx0; x < sx1; x += 2) {
+        float lum = 0; int c = 0;
+        for (int y = bestY - 12; y <= bestY + 12 && y >= y0 && y <= y1; y += 2) {
+            lum += gray[y * W + x]; c++;
+        }
+        lum = c ? lum / c : 0;
+        if (lum > bestBright) { bestBright = lum; sliderXs = x; }
+    }
+    if (outSlider) *outSlider = CGPointMake(sliderXs / sc, gapYs / sc);
+    if (outGap)    *outGap    = CGPointMake(gapXs / sc, gapYs / sc);
+    if (outConfidence) *outConfidence = bestScore;
+    if (outDiag) *outDiag = [NSString stringWithFormat:
+        @"缺口峰对 x=%d~%d(宽%d) y=%d 分=%.1f 滑块起点x=%.0f 距离=%.0f",
+        bestX1, bestX2, bestX2 - bestX1, bestY, bestScore, sliderXs, gapXs - sliderXs];
+    free(gray);
+    return YES;
+}
+
 // 点击策略轮换顺序：sendEvent(0) → 手势target直调(3) → 直接touches(1) → Moved+sendEvent(2)
 // TikTok 底部「直播」这类自定义 UIView 最吃「手势target直调」，故放在第 2 顺位尽快尝试。
 static NSInteger SNNextTapStrategy(NSInteger cur) {
@@ -204,6 +386,10 @@ static BOOL SNClassOverridesTouches(Class cls) {
 // ===== 时间开关：YES=测试版时间（10秒开播/115分下播/30秒重开/开播点一次讲解+之后每30分），NO=正式版时间（3小时40~49分下播/1~3分重开/讲解30~60分）=====
 // v1228：正式版全部功能（停止全部/低电量自动确定/点开播关面板/讲解未生效自动重试/兜底找<或X/重开软件回到99次）照常生效，
 //        仅把 kSNTestMode 设 YES 用测试版时间连测几十次；测稳定后把这一行改回 NO 即为正式版时间，其余无需改动。
+// v1235：下播后「直播结束」页叠加「新粉丝关注」卡片 + 横幅通知框，挡住总结页 X / 主页「+」按钮，
+//        HID 真触摸落在横幅上导致点击无效、下播链/循环重开卡住 → 新增 0.6「新粉丝关注/通知横幅」
+//        最高优先级自动关闭分支（只点明确「关闭/知道了/X」，绝不点「查看」以免跳走）；
+//        同时把歧义词「直播已结束」从违规词表移除，避免正常下播结束提示被误判违规熔断。
 // v1234：0042 日志（v1233 跑 5 小时）暴露三处新卡点，全部修复——
 //        ①「直播中心」总结页也含「直播旅程」，被成就弹窗分支误当成成就弹窗连点底部「关闭」
 //          (0.50,0.91) 四次无效 → 收窄成就词表 + 加总结页排除词 + 必须 OCR 命中「关闭」才点(不兜底)；
@@ -283,7 +469,7 @@ static CGPoint const kSNPointOutside  = {0.30, 0.22};
 //        注意：绝不加「社区自律公约/社区准则」类泛词，开播欢迎语里有「请务必遵守《社区自律公约》」会误熔断。
 static NSArray<NSString *> *SNViolationWords(void) {
     return @[@"การละเมิด", @"ถูกยกเลิก", @"แนวทางปฏิบัติ",
-             @"违规", @"违反", @"已被取消", @"直播已结束", @"社区准则", @"政策",
+             @"违规", @"违反", @"已被取消", @"社区准则", @"政策",
              @"限流", @"封禁", @"被停用", @"重制内容", @"预录制", @"预先录制", @"抄袭内容",
              @"直播营收准则", @"处罚", @"已被封禁", @"功能被封禁",
              @"violation", @"policy", @"violated", @"canceled", @"cancelled",
@@ -293,9 +479,21 @@ static NSArray<NSString *> *SNViolationWords(void) {
 //        不是违规，出现即点底部「关闭」而非熔断）。与 SNViolationWords 的「违规」区分开。
 // v1234：去掉过宽的「直播旅程/任务进度/STAGE」——下播后的「直播中心」总结页也含「直播旅程」，
 //        会被误当成成就弹窗连点底部「关闭」(0.50,0.91) 而总结页底部根本没有该按钮。
+// v1237（关键修复）：1227_2216 日志证实下播后弹的是另一套「下播激励成就」全屏弹窗
+//        （视图 GBLAnchorFinishIncentiveAchievmentsView + Lottie + UICollectionView，全屏模态），
+//        OCR 文字为「新成就已解锁 | 30 | 你的直播总时长 | 30 /30 | 关闭」「你的直播，成就 | 此刻！| …」。
+//        旧词表一个都不含 → 成就分支从不触发 → 下播链「关闭总结页」等待 45 秒超时跳过，
+//        循环重开时弹窗仍在并模态挡住所有点击（「拍摄页点直播」连点 7 次无效、
+//        迷路强制退回只点左上 (27,76) 连点 5 次全失败），整轮白耗约 5 分钟才开播。
+//        补齐这套弹窗的独占特征词（保留 v1234 的总结页排除逻辑不变）。
 static NSArray<NSString *> *SNAchievementWords(void) {
     return @[@"恭喜完成进度", @"累计直播", @"无任何违规行为", @"开播 25 次",
-             @"开播25次", @"直播成就", @"LIVE Journey", @"Milestone"];
+             @"开播25次", @"直播成就", @"LIVE Journey", @"Milestone",
+             // v1237 下播激励成就弹窗（新成就已解锁 / 你的直播，成就 / 此刻！）
+             @"新成就已解锁", @"成就已解锁", @"你的直播，成就", @"直播，成就",
+             @"你的直播总时长", @"直播总时长", @"此刻！", @"此刻!",
+             @"解锁新成就", @"New achievement", @"Achievement unlocked",
+             @"Your LIVE achievement", @"LIVE achievement"];
 }
 // v1234：直播中心总结页特征词——出现这些就不是成就弹窗，绝不能走成就弹窗的底部「关闭」分支
 static NSArray<NSString *> *SNLiveCenterSummaryWords(void) {
@@ -309,6 +507,34 @@ static NSArray<NSString *> *SNPromotionPageWords(void) {
              @"选择目标", @"更多直播受众", @"更多商品购买", @"服务条款已更新",
              @"付款中", @"获取价值最高", @"Place an order to unlock a reward",
              @"LIVE Promotion", @"Promote"];
+}
+// v1235：直播结束后弹出的「新粉丝关注 / 通知横幅」浮层特征词（常叠加在总结页/主页上，
+//        挡住总结页 X 或主页「+」按钮，导致下播链/循环重开卡住）。只用于识别遮挡浮层，
+//        点其明确的「关闭/知道了/X」清掉，绝不点「查看/关注」等会跳走的按钮。
+static NSArray<NSString *> *SNFollowNoticeWords(void) {
+    return @[@"关注了你", @"关注了你的直播", @"开始关注你", @"新粉丝", @"新增粉丝",
+             @"新关注", @"新关注者", @"粉丝关注", @"关注通知", @"通知横幅",
+             @"followed you", @"new follower", @"started following you",
+             @"ติดตามคุณ", @"ผู้ติดตามใหม่"];
+}
+// v1237：dycj 面板「强签名」——只有命中这些才认定屏幕上确实叠着 dycj 浮层，
+//        避免把 TikTok 自己的「相册/旋转/恢复」等普通词误当成别人插件而误过滤。
+static NSArray<NSString *> *SNDycjPanelStrongWords(void) {
+    return @[@"当前：直连", @"当前:直连", @"当前：内录", @"当前:内录",
+             @"内录开", @"内录关", @"i shu", @"VCamOverlayWindow", @"VCamFloatingPanel",
+             @"随便播"];
+}
+// v1237：dycj 面板上的按钮词（确认叠着 dycj 面板后，把这些词从 OCR 结果里整体剔除）
+static NSArray<NSString *> *SNDycjPanelButtonWords(void) {
+    return @[@"相册", @"镜像", @"直连", @"旋转", @"内录", @"恢复", @"收起",
+             @"当前：直连", @"当前:直连", @"当前：内录", @"当前:内录",
+             @"内录开", @"内录关", @"i shu", @"Album", @"Mirror", @"Rotate", @"Restore"];
+}
+// v1237：误入「收件箱 / 消息」页特征词（2216 日志 14:08:38 下播后识别到
+//        「收件箱。| + | 想来点什么？| 创建 | 2026回顾」，属于下播后误触，须退回主页）。
+static NSArray<NSString *> *SNInboxPageWords(void) {
+    return @[@"想来点什么", @"收件箱", @"全部通知", @"消息通知", @"系统通知",
+             @"Inbox", @"Notifications"];
 }
 // v1233：真违规强特征词——即使同屏混有成就词，出现这些也必须先按违规下播熔断，
 //        绝不能被成就弹窗分支吞掉（真违规弹窗不含成就词，这条是双保险）。
@@ -334,6 +560,15 @@ static NSArray<NSString *> *SNLowBatteryWords(void) {
     return @[@"แบตเตอรี่ต่ำ", @"แบตเตอรี่ใกล้หมด", @"ระดับแบตเตอรี่ต่ำ",
              @"电量低", @"低电量", @"电量不足", @"电池电量低", @"电池即将耗尽",
              @"Low Battery", @"Battery Low", @"low battery", @"battery level is low"];
+}
+// v1236：滑块/图形验证码弹窗特征词（中/英/泰三语）——命中后走本地缺口识别+拟人HID滑动
+static NSArray<NSString *> *SNSliderWords(void) {
+    return @[@"向右滑动", @"滑动滑块", @"拖动滑块", @"按住滑块", @"滑动完成", @"完成拼图",
+             @"拼图验证", @"滑块验证", @"安全验证", @"验证码", @"滑动验证", @"拖动完成",
+             @"拉动滑块", @"向右拖动", @"滑至", @"移动到缺口", @"拖动到",
+             @"slide to", @"swipe to", @"drag the", @"slide the", @"complete the slide",
+             @"security check", @"verify you are human", @"captcha", @"slider",
+             @"เลื่อนเพื่อ", @"ลากเพื่อ", @"เลื่อนทางขวา", @"ยืนยันตัวตน"];
 }
 
 // 汇总三语关键词的小工具
@@ -451,6 +686,13 @@ static void SNWriteLog(NSString *line) {
 @property (nonatomic, strong) NSDate  *lastSysLowCloseTime;// v1231：上次点系统低电量弹窗「关闭」时刻（节流）
 @property (nonatomic, strong) NSDate  *lastAchieveCloseTime;// v1233：上次点成就弹窗「关闭」时刻（节流防连点）
 @property (nonatomic, strong) NSDate  *lastPromoExitTime;// v1234：上次点付费推广页左上X退回时刻（节流防连点）
+@property (nonatomic, strong) NSDate  *lastFollowNoticeTime;// v1235：上次点新粉丝关注/通知横幅关闭时刻（节流防连点）
+@property (nonatomic, strong) NSDate  *lastSliderHandleTime; // v1236：上次处理滑块时刻（节流防连滑）
+@property (nonatomic, strong) UIImage *lastCapturedImage;    // v1236：本轮抓屏，供滑块本地缺口识别复用
+@property (nonatomic, assign) BOOL     sliderRunning;        // v1236：拟人滑动进行中，防重复触发
+@property (nonatomic, strong) NSDate  *lastDycjNoticeTime;  // v1237：上次提示 dycj 浮层干扰时刻（节流）
+@property (nonatomic, strong) NSDate  *lastInboxExitTime;   // v1237：上次从收件箱页退回时刻（节流）
+@property (nonatomic, strong) NSDate  *lastSummaryCloseTime;// v1237：上次点下播弹窗「关闭」时刻（节流）
 @property (nonatomic, assign) BOOL     scanning;         // 防重入：上一轮 OCR 没完不启动下一轮
 @property (nonatomic, weak)   UIWindow *hostWindow;       // 挂载浮层的主窗口（弱引用）
 @property (nonatomic, strong) UIButton *iconBtn;          // 收起态常驻倒计时浮条（显示距下次开播/下播倒计时，点开面板）
@@ -520,6 +762,11 @@ static void SNWriteLog(NSString *line) {
 - (NSInteger)snDetectStage:(NSString *)joined items:(NSArray<NSDictionary *> *)items;
 - (BOOL)hasGoodsOnPickPanel:(NSArray<NSDictionary *> *)items joined:(NSString *)joined;
 - (BOOL)snDismissSystemLowBatteryIfNeeded;
+- (BOOL)snHandleSliderWithImage:(UIImage *)img text:(NSString *)joined size:(CGSize)size;
+- (void)snPerformHumanSliderFrom:(CGPoint)from to:(CGPoint)to;
+- (BOOL)snHasDycjOverlayWindow;                                   // v1237：屏幕上是否叠着 dycj/VcamTang 浮层窗口
+- (NSArray<NSDictionary *> *)snFilterDycjItems:(NSArray<NSDictionary *> *)items; // v1237：剔除 dycj 面板按钮
+- (BOOL)snTapModalCloseWithItems:(NSArray<NSDictionary *> *)items size:(CGSize)size reason:(NSString *)reason; // v1237：点弹窗「关闭」
 @end
 
 @implementation SNAutomationEngine
@@ -562,7 +809,7 @@ static void SNWriteLog(NSString *line) {
                                                userInfo:nil repeats:YES];
     NSInteger dylibCnt = SNSimnoteDylibCount();
     BOOL hidOK = SNInitHIDSymbols();
-    SNWriteLog([NSString stringWithFormat:@"【v1234 正式版全套功能·当前用测试版时间连测】HID真实触摸+讲解未生效自动重试+迷路强制退回主页(回到首页即点+重走)+系统级电量不足弹窗自动点关闭+直播成就弹窗自动点关闭不误熔断+误进付费推广页紧急退回+停止全部 全部已启用；时间：10 秒开播 / 115 分钟(1小时55分)下播 / 下播后 30 秒循环重开 / 开播点一次讲解+之后每 30 分钟讲解 / 每 15 分钟查违规，共 %ld 次，点「一键开播」开始(自动关面板)——测稳定后把 kSNTestMode 改回 NO 即切正式版时间%@",
+    SNWriteLog([NSString stringWithFormat:@"【v1238 正式版全套功能·当前用测试版时间连测】面板精简(隐藏下播时间/重开等待/循环次数三行设置，仅保留开播/停止/日志/采集按钮，默认值不变)+HID真实触摸+讲解未生效自动重试+迷路强制退回主页(回到首页即点+重走)+系统级电量不足弹窗自动点关闭+直播成就弹窗自动点关闭不误熔断+下播激励成就全屏弹窗(新成就已解锁/你的直播，成就/你的直播总时长)自动点关闭不再卡循环+误进付费推广页紧急退回+误进收件箱页紧急退回+新粉丝关注/通知横幅自动关闭不挡按钮+自动识别并避开 dycj 浮层+停止全部 全部已启用；时间：10 秒开播 / 115 分钟(1小时55分)下播 / 下播后 30 秒循环重开 / 开播点一次讲解+之后每 30 分钟讲解 / 每 15 分钟查违规，共 %ld 次，点「一键开播」开始(自动关面板)——测稳定后把 kSNTestMode 改回 NO 即切正式版时间%@",
                 (long)self.loopLeft, self.fused ? @"（当前已熔断）" : @""]);
     SNWriteLog(hidOK
         ? @"【HID真实触摸通道就绪】点击改用系统级 IOHIDEvent，iOS 自行生成真实 UITouch，可过 Lynx 底层校验；每步点击会打「HID真实触摸已发」"
@@ -624,7 +871,7 @@ static void SNWriteLog(NSString *line) {
     // 左上角标题（带版本号水印，方便肉眼确认装的是不是最新版）
     UILabel *title = [[UILabel alloc] init];
     title.tag = 100;
-    title.text = @"一键开播 · 定时下播  v1234（正式功能·测试时间）";
+    title.text = @"一键开播 · 定时下播  v1238（正式功能·测试时间）";
     title.font = [UIFont boldSystemFontOfSize:14];
     title.textColor = [UIColor colorWithRed:0.35 green:0.38 blue:0.44 alpha:1];
     [panel addSubview:title];
@@ -651,9 +898,13 @@ static void SNWriteLog(NSString *line) {
     [panel addSubview:status];
     self.statusLabel = status;
 
-    // 下播时间输入区浅灰卡片
+    // v1238：下播时间 / 下播后重开等待 / 循环次数 三行设置全部不再展示（用户要求面板精简，
+    //        只留开播/停止/日志/采集按钮）。控件对象仍创建并保留，togglePanel 照常填默认值
+    //        （3小时 / 随机40-49分 / 随机1-3分 / 99次），startOneClickOpen 读取逻辑零改动，
+    //        只是把整块卡片 hidden，展开面板不再占地方。
     UIView *card = [[UIView alloc] init];
     card.tag = 102;
+    card.hidden = YES;
     card.backgroundColor = [UIColor colorWithRed:0.96 green:0.97 blue:0.98 alpha:1];
     card.layer.cornerRadius = 14;
     [panel addSubview:card];
@@ -865,46 +1116,29 @@ static void SNWriteLog(NSString *line) {
     // 常驻倒计时浮条：右侧靠上，宽高由 refreshMiniBar 按文字自适应
     self.iconBtn.frame = CGRectMake(w - 146, h * 0.22, 134, 28);
 
-    // 面板：居中，宽 w-40，高 630（容纳下播时间/重开等待/循环次数三行 + 开播/停止按钮 + 采集开关 + 诊断 + 日志入口）
+    // 面板：居中，宽 w-40，高 400（v1238 隐藏三行设置后大幅收窄，只留状态 + 开播/停止按钮 + 采集开关 + 诊断 + 日志入口）
     CGFloat pw = w - 40;
-    CGFloat ph = 630;
+    CGFloat ph = 400;
     self.panel.frame = CGRectMake(20, (h - ph) * 0.28, pw, ph);
 
     [self.panel viewWithTag:100].frame = CGRectMake(18, 16, 240, 24);       // 标题
     [self.panel viewWithTag:101].frame = CGRectMake(pw - 48, 12, 32, 32);   // X
     self.statusLabel.frame = CGRectMake(16, 50, pw - 32, 50);   // 两行状态
 
+    // v1238：tag 102 设置卡片整块隐藏，不再参与布局；内部输入框仍保留供 startOneClickOpen 读默认值
     UIView *card = [self.panel viewWithTag:102];
+    card.hidden = YES;
     card.frame = CGRectMake(16, 110, pw - 32, 216);
-    CGFloat fw = 70;    // 输入框宽
-    CGFloat fx = pw - 32 - fw - 12;   // 输入框右对齐 x
 
-    // 第一行：下播时间（标签 + 小时框/时 + 分钟框/分）
-    [card viewWithTag:103].frame = CGRectMake(14, 10, 120, 24);             // 「下播时间」
-    [card viewWithTag:108].frame = CGRectMake(14, 40, 54, 34);              // 小时框
-    [card viewWithTag:109].frame = CGRectMake(70, 44, 28, 26);              // 「小时」
-    [card viewWithTag:104].frame = CGRectMake(102, 40, 54, 34);             // 分钟框
-    [card viewWithTag:110].frame = CGRectMake(160, 44, 132, 26);            // 「分（留空随机40-50）」
-
-    // 第二行：下播后重开等待
-    [card viewWithTag:111].frame = CGRectMake(14, 86, 150, 24);             // 「下播后重开等待」
-    [card viewWithTag:106].frame = CGRectMake(fx, 82, fw, 34);              // 重开等待框
-    [card viewWithTag:112].frame = CGRectMake(14, 118, pw - 56, 20);        // 「分钟（留空随机1-5）」
-
-    // 第三行：循环次数
-    [card viewWithTag:113].frame = CGRectMake(14, 146, 120, 24);            // 「循环次数」
-    [card viewWithTag:114].frame = CGRectMake(fx, 142, fw, 34);             // 循环次数框
-    [card viewWithTag:115].frame = CGRectMake(14, 180, pw - 56, 20);        // 「次（默认99，默认循环）」
-
-    self.saveBtn.frame = CGRectMake(16, 340, pw - 32, 48);    // ▶ 一键开播
-    self.reenableBtn.frame = CGRectMake(16, 340, pw - 32, 48);
-    self.stopBtn.frame = CGRectMake(16, 394, pw - 32, 44);    // ■ 停止全部
-    self.logBtn.frame = CGRectMake(16, 444, pw - 32, 32);
+    self.saveBtn.frame = CGRectMake(16, 112, pw - 32, 48);    // ▶ 一键开播
+    self.reenableBtn.frame = CGRectMake(16, 112, pw - 32, 48);
+    self.stopBtn.frame = CGRectMake(16, 166, pw - 32, 44);    // ■ 停止全部
+    self.logBtn.frame = CGRectMake(16, 216, pw - 32, 32);
     CGFloat halfW = (pw - 32 - 8) / 2.0;   // 采集/透视两个开关并排
-    self.collectBtn.frame = CGRectMake(16, 482, halfW, 32);
-    self.spyBtn.frame = CGRectMake(16 + halfW + 8, 482, halfW, 32);
-    self.stepLabel.frame = CGRectMake(16, 520, pw - 32, 20);
-    self.diagLabel.frame = CGRectMake(16, 542, pw - 32, 76);
+    self.collectBtn.frame = CGRectMake(16, 254, halfW, 32);
+    self.spyBtn.frame = CGRectMake(16 + halfW + 8, 254, halfW, 32);
+    self.stepLabel.frame = CGRectMake(16, 292, pw - 32, 20);
+    self.diagLabel.frame = CGRectMake(16, 314, pw - 32, 76);
 
     // 日志窗口：占屏中央大部分，可上下滚动，带「刷新 / 导出 / 清空 / 关闭」
     CGFloat lw = w - 30;
@@ -1434,8 +1668,8 @@ static void SNWriteLog(NSString *line) {
     // 用户不用发日志、看一眼右上角就能确认是否只剩 1 份新版在运行。
     NSInteger dc = SNSimnoteDylibCount();
     NSString *prefix = dc > 1
-        ? [NSString stringWithFormat:@"⚠%ld份 v1234 ", (long)dc]
-        : @"v1234 ";
+        ? [NSString stringWithFormat:@"⚠%ld份 v1238 ", (long)dc]
+        : @"v1238 ";
     NSString *txt = [prefix stringByAppendingString:[self miniStatusText]];
     if (![txt isEqualToString:[self.iconBtn titleForState:UIControlStateNormal]]) {
         [self.iconBtn setTitle:txt forState:UIControlStateNormal];
@@ -1623,7 +1857,14 @@ static void SNWriteLog(NSString *line) {
     // 否则会点到「结束直播？分享你的直播…」这行标题上，而不是「立即结束」按钮。
     NSArray *endNow = SNWords(@[@"จบตอนนี้"], @[@"立即结束", @"现在结束", @"马上结束"], @[@"End now"]);
     NSArray *endDlg = SNWords(@[@"จบ LIVE หรือไม่"], @[@"结束直播", @"确定要结束"], @[@"End LIVE"]);
-    NSArray *summary = SNWords(@[@"เยี่ยมมาก"], @[@"直播总结", @"太棒了", @"完成", @"数据"], @[@"LIVE summary", @"Great", @"Summary"]);
+    // v1237：下播后可能出现的两类屏都要在这一步清掉，否则循环重开必卡：
+    //   ①「直播中心」总结页（太棒了/直播总结/数据）→ 点左上 X；
+    //   ②「新成就已解锁 / 你的直播，成就 / 你的直播总时长 / 此刻！」全屏激励弹窗
+    //     （GBLAnchorFinishIncentiveAchievmentsView，只有底部「关闭」、左上无 X）。
+    //     旧版 wait 词表不含它 → 干等 45 秒超时跳过，弹窗一直模态挡住后续所有点击。
+    NSMutableArray *summary = [SNWords(@[@"เยี่ยมมาก"], @[@"直播总结", @"太棒了", @"完成", @"数据"], @[@"LIVE summary", @"Great", @"Summary"]) mutableCopy];
+    [summary addObjectsFromArray:SNAchievementWords()];
+    [summary addObjectsFromArray:SNLiveCenterSummaryWords()];
     return @[
         @{ @"name": @"点右上电源", @"tapPoint": [NSValue valueWithCGPoint:kSNPointPower],
            @"avoid": endDlg },
@@ -1632,7 +1873,9 @@ static void SNWriteLog(NSString *line) {
         @{ @"name": @"确认结束直播",
            @"tapKeyword": endNow,
            @"fallbackPoint": [NSValue valueWithCGPoint:kSNPointEndNow] },
-        @{ @"name": @"关闭总结页", @"wait": summary, @"tapPoint": [NSValue valueWithCGPoint:kSNPointCloseX] },
+        // v1237：先按 OCR 点「关闭/知道了」（成就弹窗只有这个按钮），没有再点左上 X（总结页）
+        @{ @"name": @"关闭总结页", @"wait": summary, @"modalClose": @YES,
+           @"tapPoint": [NSValue valueWithCGPoint:kSNPointCloseX] },
         @{ @"name": @"回主页点+", @"avoid": SNWords(nil, @[@"结束直播", @"现在结束"], @[@"End now"]),
            @"tapPoint": [NSValue valueWithCGPoint:kSNPointPlus] }
     ];
@@ -1849,6 +2092,14 @@ static void SNWriteLog(NSString *line) {
             SNWriteLog([NSString stringWithFormat:@"【迷路自愈·已回到主页】结束强制退回，立即重新点+开播｜识别:%@", joined]);
             // 不 return，直接落入下方规则引擎，规则3「主页点+」当场点 + 重走流程
         } else {
+            // v1237：强制退回窗口里先试「关闭/知道了」（下播激励成就弹窗只有底部关闭、
+            //        左上根本没有 X/<，旧版连点 5 次 (27,76) 全失败白耗 1 分钟），再退回点 X/<。
+            if (self.lastSummaryCloseTime &&
+                [now timeIntervalSinceDate:self.lastSummaryCloseTime] < 3.0) return;
+            if ([self snTapModalCloseWithItems:items size:size reason:@"迷路退回·模态弹窗"]) {
+                self.lastGoodStageTime = now;
+                return;
+            }
             CGPoint bp = CGPointZero;
             if (![self hitCloseSymbol:items size:size point:&bp]) {
                 bp = CGPointMake(kSNPointCloseX.x * size.width, kSNPointCloseX.y * size.height);
@@ -1892,6 +2143,15 @@ static void SNWriteLog(NSString *line) {
     if (!self.lastAdaptiveTapTime) self.lastAdaptiveTapTime = now;
     if ([now timeIntervalSinceDate:self.lastAdaptiveTapTime] > 35.0 && !self.didAddGoods) {
         self.stuckRecoverCount += 1;
+        // v1237：先试「关闭/知道了」——很多卡死其实是下播激励成就弹窗模态挡住，
+        //        它没有左上 X，点 (27,76) 永远无效。
+        if ([self snTapModalCloseWithItems:items size:size reason:@"卡住自愈·模态弹窗"]) {
+            self.lastAdaptiveTapTime = now;
+            self.lastGoodStageTime = now;
+            self.ruleLastRun = [NSMutableDictionary dictionary];
+            [self refreshPanelInfo];
+            return;
+        }
         CGPoint ep = CGPointMake(kSNPointCloseX.x * size.width, kSNPointCloseX.y * size.height);
         [self tapAtPoint:ep];
         [self markTap];
@@ -2514,6 +2774,75 @@ static void SNWriteLog(NSString *line) {
     return YES;
 }
 
+// v1237：检测屏幕上是否叠着 dycj / VcamTang（「随便播」）的浮层窗口。
+//        2216 日志触摸透视命中链已证实该窗口类名为 VCamOverlayWindow（frame {{80.67,232},{300,420}}），
+//        它会拦截 SN 的 HID 真触摸，且它的按钮文字会被 OCR 当成 TikTok 页面。
+//        判到就：①把它的按钮从 OCR 结果里剔除；②禁止把点击目标定在它的 frame 内。
+- (BOOL)snHasDycjOverlayWindow {
+    for (UIWindow *w in UIApplication.sharedApplication.windows) {
+        if (w.hidden || w.alpha < 0.01) continue;
+        NSString *cn = NSStringFromClass(w.class);
+        if ([cn containsString:@"VCam"] || [cn containsString:@"Vcam"]) return YES;
+        for (UIView *v in w.subviews) {
+            NSString *vn = NSStringFromClass(v.class);
+            if ([vn containsString:@"VCam"] || [vn containsString:@"Vcam"]) return YES;
+        }
+    }
+    return NO;
+}
+
+// v1237：把 dycj 面板上的按钮词从 OCR items 里剔除（只有强签名命中时才剔，避免误删 TikTok 自己的词）
+- (NSArray<NSDictionary *> *)snFilterDycjItems:(NSArray<NSDictionary *> *)items {
+    if (!items.count) return items;
+    NSMutableString *all = [NSMutableString string];
+    for (NSDictionary *it in items) {
+        NSString *t = it[@"text"];
+        if (t) [all appendString:t];
+    }
+    BOOL strong = NO;
+    for (NSString *w in SNDycjPanelStrongWords()) {
+        if ([all containsString:w]) { strong = YES; break; }
+    }
+    if (!strong) return items;
+    NSMutableArray *keep = [NSMutableArray array];
+    NSArray *btnWords = SNDycjPanelButtonWords();
+    for (NSDictionary *it in items) {
+        NSString *t = it[@"text"];
+        BOOL bad = NO;
+        for (NSString *w in btnWords) {
+            if ([t containsString:w]) { bad = YES; break; }
+        }
+        if (!bad) [keep addObject:it];
+    }
+    return keep;
+}
+
+// v1237：点掉「只有底部『关闭』、左上角没有 X/<」的模态弹窗。
+//        2216 日志证实：下播激励成就弹窗（GBLAnchorFinishIncentiveAchievmentsView）就是这种形态，
+//        迷路强制退回只会点左上 (27,76)，连点 5 次全失败、白耗约 1 分钟。
+//        顺序：①OCR 命中「关闭/知道了/Close」按钮（优先底部，再全屏）→ ②X/< 符号 → ③不点。
+- (BOOL)snTapModalCloseWithItems:(NSArray<NSDictionary *> *)items
+                            size:(CGSize)size
+                          reason:(NSString *)reason {
+    CGPoint p = CGPointZero;
+    NSArray *closeKw = @[@"关闭", @"知道了", @"我知道了", @"好的", @"取消",
+                         @"Close", @"Got it", @"OK", @"ปิด", @"ปิดหน้าต่าง"];
+    BOOL hit = [self items:items hitKeyword:closeKw size:size tapX:0.5 minY:0.60 maxY:1.0 point:&p];
+    if (!hit) hit = [self items:items hitKeyword:closeKw size:size tapX:0.5 minY:0 point:&p];
+    BOOL bySymbol = NO;
+    if (!hit) {
+        bySymbol = [self hitCloseSymbol:items size:size point:&p];
+        hit = bySymbol;
+    }
+    if (!hit) return NO;
+    [self tapAtPoint:p];
+    [self markTap];
+    self.lastSummaryCloseTime = [NSDate date];
+    SNWriteLog([NSString stringWithFormat:@"【%@】点%@(%.0f,%.0f)清掉模态弹窗，继续下播/循环重开",
+                reason, bySymbol ? @"X/<" : @"「关闭」", p.x, p.y]);
+    return YES;
+}
+
 // 拍摄页底部「相机 创作 直播」里的「直播」标签精确定位。
 // 真机诊断：OCR 能认出「直播」，但常漏认旁边灰色小字「相机/创作」，
 // 所以不要求三词全中；只要下半屏认出「直播」就判定在拍摄页。
@@ -2778,6 +3107,7 @@ static void SNWriteLog(NSString *line) {
         if (!img) { self.scanning = NO; return; }
         CGSize imgSize = img.size;
         __weak typeof(self) weakSelf = self;
+        weakSelf.lastCapturedImage = img;  // v1236：供滑块分支复用同一张抓屏做本地缺口识别
         dispatch_async(dispatch_get_global_queue(DISPATCH_QUEUE_PRIORITY_LOW, 0), ^{
             @autoreleasepool {
                 [weakSelf ocrImage:img centerOnly:centerOnly completion:^(NSArray<NSDictionary *> *items) {
@@ -2798,6 +3128,24 @@ static void SNWriteLog(NSString *line) {
                                 if ([t containsString:w]) { isSelf = YES; break; }
                             }
                             if (!isSelf) [clean addObject:i];
+                        }
+                        // v1237：剔除 dycj/VcamTang 浮层面板上的按钮文字（相册/镜像/直连/旋转/内录/恢复），
+                        //        否则会被当成 TikTok 页面触发「新页面」与「迷路强制退回主页」去点它的浮层。
+                        BOOL dycjOn = [weakSelf snHasDycjOverlayWindow];
+                        if (!dycjOn) {
+                            NSMutableString *tmp = [NSMutableString string];
+                            for (NSDictionary *i in clean) { NSString *t = i[@"text"]; if (t) [tmp appendString:t]; }
+                            for (NSString *w in SNDycjPanelStrongWords()) {
+                                if ([tmp containsString:w]) { dycjOn = YES; break; }
+                            }
+                        }
+                        if (dycjOn) {
+                            NSArray *filtered = [weakSelf snFilterDycjItems:clean];
+                            if (filtered.count != clean.count) {
+                                SNWriteLog([NSString stringWithFormat:@"【v1237 检测到 dycj 浮层】已从识别结果剔除 %lu 个它的按钮，不当页面/不误点（建议改用 dycj 双按钮版并保持收起）",
+                                            (unsigned long)(clean.count - filtered.count)]);
+                                clean = [filtered mutableCopy];
+                            }
                         }
                         NSMutableArray *texts = [NSMutableArray array];
                         for (NSDictionary *i in clean) [texts addObject:i[@"text"]];
@@ -2925,6 +3273,16 @@ static void SNWriteLog(NSString *line) {
         return;
     }
 
+    // 0.2) v1236 滑块/图形验证码：本地缺口识别 + 拟人 HID 滑动自动过关（不联网、不需卡密）。
+    //      滑块弹窗会模态挡住所有正常操作，必须最优先处理；过完再继续开播/讲解/下播链。
+    if ([self text:joined containsAny:SNSliderWords()]) {
+        if ([self snHandleSliderWithImage:self.lastCapturedImage text:joined size:size]) {
+            [self refreshPanelInfo];
+            return;
+        }
+        // 没识别出可靠缺口不盲滑：交给其它规则（如关闭符号/下播链），下一轮再试
+    }
+
     // 0.4) v1234 误进「直播推广 / 付费投流」页紧急退回（最高优先级，防止误扣费+卡死）：
     //      0042 日志证实 21:41:37「商店」被 OCR 拆成「商」「店」，点企业回退点 (0.86,0.60)
     //      点进了「直播推广 / 设置预算和期限 / 付款中」付费页，卡 40 分钟且出现「付款中」危险信号。
@@ -2947,27 +3305,75 @@ static void SNWriteLog(NSString *line) {
         return;
     }
 
-    // 0.5) v1233/v1234 TikTok 正向「恭喜完成进度」成就弹窗（非违规，最高优先级拦在违规检测前）：
+    // 0.5) v1233/v1234/v1237 TikTok 正向「成就/进度」弹窗（非违规，最高优先级拦在违规检测前）：
     //      弹窗含「开播 25 次且无任何违规行为」，带「违规」二字会被违规词表误命中而误熔断；
     //      且挡在起步区左上无 X、迷路强制退回只点 (27,76) 点不掉 → 迷路自愈疯狂刷屏。
-    //      命中成就特征且不含真违规强词、也不含「直播中心」总结页特征时，点底部「关闭」清掉弹窗。
     //      v1234：必须 OCR 真的命中底部「关闭」按钮才点，找不到就不点（不再兜底点 (0.50,0.91)，
     //      否则会把「直播中心」总结页误当成成就弹窗连点无效坐标）。
+    //      v1237：词表补齐「新成就已解锁 / 你的直播，成就 / 你的直播总时长 / 此刻！」这套
+    //      下播激励全屏弹窗（2216 日志 20:12:44 起卡了近 5 分钟的真凶）；点关闭改用
+    //      snTapModalClose（先底部「关闭」→ 全屏「关闭/知道了」→ X/<），不再只认 minY≥0.75。
     if ([self text:joined containsAny:SNAchievementWords()] &&
         ![self text:joined containsAny:SNStrongViolationWords()] &&
         ![self text:joined containsAny:SNLiveCenterSummaryWords()]) {
         if (self.lastAchieveCloseTime &&
-            [[NSDate date] timeIntervalSinceDate:self.lastAchieveCloseTime] < 6.0) return;
-        CGPoint p = CGPointZero;
-        BOOL hit = [self items:items hitKeyword:@[@"关闭", @"Close", @"ปิด", @"ปิดหน้าต่าง"]
-                          size:size tapX:0.5 minY:0.75 maxY:1.0 point:&p];
-        if (!hit) return;   // 没有明确的底部「关闭」按钮，不误点，交给其它规则处理
+            [[NSDate date] timeIntervalSinceDate:self.lastAchieveCloseTime] < 4.0) return;
+        if (![self snTapModalCloseWithItems:items size:size reason:@"成就弹窗·非违规"]) return;
         self.lastAchieveCloseTime = [NSDate date];
+        self.lastGoodStageTime = [NSDate date];  // 成就弹窗属正常流程，别让迷路看门狗误判
+        // v1237：弹窗清掉后，下播链/自适应都应立刻继续，别停在旧步骤上
+        self.sameRuleTapCount = 0;
+        self.lastTapOcrText = nil;
+        self.lastAdaptiveTapTag = nil;
+        [self refreshPanelInfo];
+        return;
+    }
+
+    // 0.55) v1237 误入「收件箱 / 消息」页紧急退回（2216 日志 14:08:38 下播后误进收件箱页）：
+    //       只点左上 X/< 退回，绝不点页面里的「创建/2026回顾」等入口。
+    if ([self text:joined containsAny:SNInboxPageWords()] &&
+        ![self text:joined containsAny:@[@"首页", @"推荐", @"关注", @"粉丝"]]) {
+        if (self.lastInboxExitTime &&
+            [[NSDate date] timeIntervalSinceDate:self.lastInboxExitTime] < 6.0) return;
+        self.lastInboxExitTime = [NSDate date];
+        CGPoint p = CGPointZero;
+        if (![self hitCloseSymbol:items size:size point:&p]) {
+            p = CGPointMake(kSNPointCloseX.x * size.width, kSNPointCloseX.y * size.height);
+        }
         [self tapAtPoint:p];
         [self markTap];
-        self.lastGoodStageTime = [NSDate date];  // 成就弹窗属正常流程，别让迷路看门狗误判
-        SNWriteLog([NSString stringWithFormat:@"【成就弹窗·非违规】点底部「关闭」(%.0f,%.0f)清掉，不触发违规熔断/迷路自愈｜%@",
+        self.ruleLastRun = [NSMutableDictionary dictionary];
+        self.lastGoodStageTime = [NSDate date];
+        SNWriteLog([NSString stringWithFormat:@"【误进收件箱/消息页·紧急退回】点左上X/返回(%.0f,%.0f)并清状态重走｜%@",
                     p.x, p.y, joined]);
+        [self refreshPanelInfo];
+        return;
+    }
+
+    // 0.6) v1235 直播结束后「新粉丝关注 / 通知横幅」浮层自动关闭（挡住总结页 X / 主页「+」按钮）：
+    //      直播结束页叠加新粉丝关注卡片 + 横幅通知，HID 真触摸落在横幅上导致按钮点不到、下播链/重开卡住。
+    //      命中关注/通知特征且非真违规时，只点明确的「关闭/知道了/X/<」清掉遮挡，
+    //      绝不点「查看/关注/查看主页」以免跳转；带 4 秒节流防连点，找不到明确关闭按钮就不盲点。
+    if ([self text:joined containsAny:SNFollowNoticeWords()] &&
+        ![self text:joined containsAny:SNStrongViolationWords()]) {
+        if (self.lastFollowNoticeTime &&
+            [[NSDate date] timeIntervalSinceDate:self.lastFollowNoticeTime] < 4.0) return;
+        CGPoint p = CGPointZero;
+        BOOL hit = [self items:items hitKeyword:@[@"关闭", @"知道了", @"忽略", @"跳过",
+                                                  @"Close", @"Dismiss", @"ปิด", @"ปิดหน้าต่าง"]
+                          size:size tapX:0.5 minY:0 point:&p];
+        BOOL bySymbol = NO;
+        if (!hit) {
+            bySymbol = [self hitCloseSymbol:items size:size point:&p];
+            hit = bySymbol;
+        }
+        if (!hit) return;   // 没有明确关闭按钮就不盲点，交给其它规则处理
+        self.lastFollowNoticeTime = [NSDate date];
+        [self tapAtPoint:p];
+        [self markTap];
+        self.lastGoodStageTime = [NSDate date];  // 清遮挡属正常流程，别让迷路看门狗误判
+        SNWriteLog([NSString stringWithFormat:@"【新粉丝关注/通知横幅·自动关闭】点%@(%.0f,%.0f)清掉遮挡，继续下播/重开｜%@",
+                    bySymbol ? @"X/<" : @"关闭/知道了", p.x, p.y, joined]);
         [self refreshPanelInfo];
         return;
     }
@@ -3148,6 +3554,19 @@ static void SNWriteLog(NSString *line) {
         return;
     }
 
+    // v1237：模态弹窗步骤（只有底部「关闭」、左上无 X）——先按 OCR 点「关闭/知道了」，
+    //        命中就前进；都没命中才走下面的固定坐标（总结页左上 X）。
+    if ([step[@"modalClose"] boolValue]) {
+        if (self.lastSummaryCloseTime &&
+            [[NSDate date] timeIntervalSinceDate:self.lastSummaryCloseTime] < 3.0) return;
+        if ([self snTapModalCloseWithItems:items size:size
+                                    reason:[NSString stringWithFormat:@"下播链·步骤「%@」", step[@"name"]]]) {
+            self.stepIndex++;
+            self.stepEnterTime = [NSDate date];
+            return;
+        }
+    }
+
     // 点固定坐标
     NSValue *pv = step[@"tapPoint"];
     if (pv) {
@@ -3191,7 +3610,8 @@ static void SNWriteLog(NSString *line) {
 - (void)stepTimeoutCheck:(NSDictionary *)step {
     if (!self.stepEnterTime) { self.stepEnterTime = [NSDate date]; return; }
     NSTimeInterval waited = [[NSDate date] timeIntervalSinceDate:self.stepEnterTime];
-    NSTimeInterval limit = step[@"choices"] ? 20.0 : 45.0;
+    // v1237：模态弹窗步骤只给 12 秒——超时也必须前进，否则弹窗会一直模态挡住后续所有点击
+    NSTimeInterval limit = step[@"choices"] ? 20.0 : ([step[@"modalClose"] boolValue] ? 12.0 : 45.0);
     if (waited >= limit) {
         SNWriteLog([NSString stringWithFormat:@"步骤「%@」等待超时，跳过", step[@"name"]]);
         self.stepIndex++;
@@ -3256,6 +3676,138 @@ static void SNWriteLog(NSString *line) {
             CFRelease(up);
         }
     });
+    return YES;
+}
+
+// v1236：拟人 HID 滑动（移植自 js/sw.js simulationSlide）。
+// 单指不抬起、固定 fingerID：贝塞尔曲线 + 3 个随机控制点 + 50 步正弦速度 + ±2px 微颤
+// + 按下停顿 80ms + 惯性过头 20~30px + 5 步回正 + 左右晃动 ±5px + 抬起。
+- (void)snPerformHumanSliderFrom:(CGPoint)from to:(CGPoint)to {
+    if (!SNInitHIDSymbols()) {
+        SNWriteLog(@"【滑块】HID 符号未就绪，放弃拟人滑动");
+        self.sliderRunning = NO;
+        return;
+    }
+    UIWindow *win = [self baseWindow];
+    if (!win) { self.sliderRunning = NO; return; }
+    CGFloat sx = floorf(from.x), sy = floorf(from.y);
+    CGFloat ex = floorf(to.x),   ey = floorf(to.y);
+    CGFloat dist = ex - sx;
+    if (dist < 15) { SNWriteLog([NSString stringWithFormat:@"【滑块】缺口距离过近(%.0f)，不滑", dist]); self.sliderRunning = NO; return; }
+
+    // 3 个中间控制点，Y 轴随机偏移 ±15 / ±15 / ±10，让每次曲线形状不同
+    CGPoint ctrl[5];
+    ctrl[0] = CGPointMake(sx, sy);
+    ctrl[1] = CGPointMake(sx + floorf(dist * 0.25), sy + ((CGFloat)(arc4random_uniform(30)) - 15));
+    ctrl[2] = CGPointMake(sx + floorf(dist * 0.50), sy + ((CGFloat)(arc4random_uniform(30)) - 15));
+    ctrl[3] = CGPointMake(sx + floorf(dist * 0.75), sy + ((CGFloat)(arc4random_uniform(20)) - 10));
+    ctrl[4] = CGPointMake(ex, ey);
+
+    int steps = 50;
+    int delays[128];
+    SNSliderDelays(steps, 1500, delays);
+    CGPoint pos[128];
+    for (int i = 0; i <= steps; i++) pos[i] = SNBezierPoint((CGFloat)i / steps, ctrl, 5);
+
+    // 组装帧序列：每帧 = (坐标, 是否按下触摸, 距上一帧的毫秒)
+    NSMutableArray<NSValue *> *ptsArr = [NSMutableArray array];
+    NSMutableArray<NSNumber *> *dlyArr = [NSMutableArray array];
+    NSMutableArray<NSNumber *> *touchArr = [NSMutableArray array];
+    #define SN_ADD_FRAME(P, TOUCH, DELAY) do { \
+        [ptsArr addObject:[NSValue valueWithCGPoint:(P)]]; \
+        [touchArr addObject:@(TOUCH)]; \
+        [dlyArr addObject:@(DELAY)]; \
+    } while (0)
+
+    // 起点按下 + 停顿 80ms
+    SN_ADD_FRAME(pos[0], YES, 80);
+    // 主滑动：贝塞尔 + 中间点 ±2px 微颤
+    for (int i = 1; i <= steps; i++) {
+        CGPoint p = pos[i];
+        if (i < steps) {
+            if (arc4random_uniform(2)) p.x += (CGFloat)(arc4random_uniform(5)) - 2;
+            if (arc4random_uniform(2)) p.y += (CGFloat)(arc4random_uniform(5)) - 2;
+        }
+        SN_ADD_FRAME(p, YES, delays[i < steps ? i : steps]);
+    }
+    // 惯性过头 20~30px，分 3 步
+    CGFloat over = (CGFloat)(arc4random_uniform(11)) + 20;
+    SN_ADD_FRAME(CGPointMake(ex + floorf(over * 0.4), ey), YES, 80);
+    SN_ADD_FRAME(CGPointMake(ex + floorf(over * 0.75), ey), YES, 80);
+    SN_ADD_FRAME(CGPointMake(ex + over, ey), YES, 100);
+    // 5 步慢慢回正到终点
+    for (int i = 1; i <= 5; i++) {
+        CGFloat rx = (ex + over) + (ex - (ex + over)) * ((CGFloat)i / 5);
+        SN_ADD_FRAME(CGPointMake(rx, ey), YES, 120);
+    }
+    // 左右晃动 ±5px
+    SN_ADD_FRAME(CGPointMake(ex - 5, ey), YES, 80);
+    SN_ADD_FRAME(CGPointMake(ex, ey),     YES, 80);
+    SN_ADD_FRAME(CGPointMake(ex + 5, ey), YES, 80);
+    SN_ADD_FRAME(CGPointMake(ex, ey),     YES, 100);
+    // 抬起
+    SN_ADD_FRAME(CGPointMake(ex, ey), NO, 0);
+    #undef SN_ADD_FRAME
+
+    uint32_t fid = ++snHIDCallbackID;  // 整段滑动固定同一 fingerID
+    __block NSInteger cumMs = 0;
+    NSInteger totalFrames = ptsArr.count;
+    SNWriteLog([NSString stringWithFormat:
+        @"【滑块·拟人HID滑动】起点(%.0f,%.0f)→缺口(%.0f,%.0f) 距离%.0f 帧数%ld 过头%.0f 指纹ID=%u",
+        sx, sy, ex, ey, dist, (long)totalFrames, over, fid]);
+    for (NSInteger k = 0; k < totalFrames; k++) {
+        CGPoint p = [ptsArr[k] CGPointValue];
+        BOOL isTouch = [touchArr[k] boolValue];
+        NSInteger d = [dlyArr[k] integerValue];
+        cumMs += d;
+        NSInteger fireAt = cumMs;
+        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(fireAt * NSEC_PER_MSEC)),
+                       dispatch_get_main_queue(), ^{
+            SNHIDEventRef ev = SNCreateHIDSliderEvent(p, isTouch, fid);
+            if (ev) {
+                SNPostHIDDigitizerEvent(ev, win);
+                CFRelease(ev);
+            }
+        });
+    }
+    NSInteger finishMs = cumMs + 1800;
+    __weak typeof(self) ws = self;
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(finishMs * NSEC_PER_MSEC)),
+                   dispatch_get_main_queue(), ^{
+        ws.sliderRunning = NO;
+        ws.lastGoodStageTime = [NSDate date];
+        SNWriteLog([NSString stringWithFormat:@"【滑块】拟人滑动完成，%ld毫秒后复查是否过关", (long)finishMs]);
+    });
+}
+
+// v1236：滑块验证码主处理——本地缺口识别 → 拟人 HID 滑动 → 返回是否已发起滑动
+- (BOOL)snHandleSliderWithImage:(UIImage *)img text:(NSString *)joined size:(CGSize)size {
+    if (self.sliderRunning) return YES;   // 正在滑，别重复触发
+    if (self.lastSliderHandleTime &&
+        [[NSDate date] timeIntervalSinceDate:self.lastSliderHandleTime] < 6.0) return NO;
+    if (!img) return NO;
+
+    CGPoint slider = CGPointZero, gap = CGPointZero;
+    CGFloat conf = 0;
+    NSString *diag = nil;
+    BOOL found = SNLocalDetectSliderGap(img, &slider, &gap, &conf, &diag);
+    SNWriteLog([NSString stringWithFormat:@"【滑块·本地识别】%@｜%@",
+                found ? @"命中缺口" : @"未命中", diag ?: @"无诊断"]);
+    if (!found) {
+        self.lastSliderHandleTime = [NSDate date];  // 节流，避免每 2 秒刷一次日志
+        return NO;
+    }
+    // 缺口距离做合理性夹取（防极端误判滑飞出屏）
+    CGFloat maxDist = size.width * 0.72;
+    CGFloat dist = gap.x - slider.x;
+    if (dist < 20 || dist > maxDist) {
+        SNWriteLog([NSString stringWithFormat:@"【滑块】距离%.0f不合理(应20~%.0f)，放弃本次", dist, maxDist]);
+        self.lastSliderHandleTime = [NSDate date];
+        return NO;
+    }
+    self.lastSliderHandleTime = [NSDate date];
+    self.sliderRunning = YES;
+    [self snPerformHumanSliderFrom:slider to:gap];
     return YES;
 }
 
@@ -3916,6 +4468,26 @@ static void SNWriteLog(NSString *line) {
 - (void)tapAtPoint:(CGPoint)point {
     UIWindow *win = [self baseWindow];   // 明确排除悬浮窗口，避免误点到浮层
     if (!win) return;
+    // v1237：点击落点若落在 dycj/VcamTang 浮层窗口内，直接放弃——点它只会误触别人的按钮
+    //        （相册/镜像/直连/旋转/内录/恢复），还会被它的窗口拦截导致 SN 自己的点击也无效。
+    for (UIWindow *w in UIApplication.sharedApplication.windows) {
+        if (w == win || w.hidden || w.alpha < 0.01) continue;
+        NSString *cn = NSStringFromClass(w.class);
+        BOOL isDycj = [cn containsString:@"VCam"] || [cn containsString:@"Vcam"];
+        if (!isDycj) {
+            for (UIView *v in w.subviews) {
+                NSString *vn = NSStringFromClass(v.class);
+                if ([vn containsString:@"VCam"] || [vn containsString:@"Vcam"]) { isDycj = YES; break; }
+            }
+        }
+        if (!isDycj) continue;
+        CGRect f = [w convertRect:w.bounds toWindow:win];
+        if (CGRectContainsPoint(f, point)) {
+            SNWriteLog([NSString stringWithFormat:@"【v1237 避开 dycj 浮层】目标点(%.0f,%.0f)落在 %@ 内，放弃本次点击（请把 dycj 面板收起或改用双按钮版）",
+                        point.x, point.y, cn]);
+            return;
+        }
+    }
     // 点击落点若被自己的浮层/日志窗口挡住，整个点击过程都隐藏浮层，保证点到 TikTok 真实界面
     BOOL ih = self.iconBtn.hidden, ph = self.panel.hidden, lh = self.logPanel.hidden;
     CGFloat ia = self.iconBtn.alpha, pa = self.panel.alpha, la = self.logPanel.alpha;
