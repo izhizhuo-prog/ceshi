@@ -809,7 +809,7 @@ static void SNWriteLog(NSString *line) {
                                                userInfo:nil repeats:YES];
     NSInteger dylibCnt = SNSimnoteDylibCount();
     BOOL hidOK = SNInitHIDSymbols();
-    SNWriteLog([NSString stringWithFormat:@"【v1238 正式版全套功能·当前用测试版时间连测】面板精简(隐藏下播时间/重开等待/循环次数三行设置，仅保留开播/停止/日志/采集按钮，默认值不变)+HID真实触摸+讲解未生效自动重试+迷路强制退回主页(回到首页即点+重走)+系统级电量不足弹窗自动点关闭+直播成就弹窗自动点关闭不误熔断+下播激励成就全屏弹窗(新成就已解锁/你的直播，成就/你的直播总时长)自动点关闭不再卡循环+误进付费推广页紧急退回+误进收件箱页紧急退回+新粉丝关注/通知横幅自动关闭不挡按钮+自动识别并避开 dycj 浮层+停止全部 全部已启用；时间：10 秒开播 / 115 分钟(1小时55分)下播 / 下播后 30 秒循环重开 / 开播点一次讲解+之后每 30 分钟讲解 / 每 15 分钟查违规，共 %ld 次，点「一键开播」开始(自动关面板)——测稳定后把 kSNTestMode 改回 NO 即切正式版时间%@",
+    SNWriteLog([NSString stringWithFormat:@"【v1239 正式版全套功能·当前用测试版时间连测】修复添加商品卡住(v1237 的 dycj 浮层整窗放弃点击改为临时隐藏浮层穿透点击，直播商品集/圆圈/全部添加不再被误拦)+面板精简(隐藏下播时间/重开等待/循环次数三行设置，仅保留开播/停止/日志/采集按钮，默认值不变)+HID真实触摸+讲解未生效自动重试+迷路强制退回主页(回到首页即点+重走)+系统级电量不足弹窗自动点关闭+直播成就弹窗自动点关闭不误熔断+下播激励成就全屏弹窗(新成就已解锁/你的直播，成就/你的直播总时长)自动点关闭不再卡循环+误进付费推广页紧急退回+误进收件箱页紧急退回+新粉丝关注/通知横幅自动关闭不挡按钮+停止全部 全部已启用；时间：10 秒开播 / 115 分钟(1小时55分)下播 / 下播后 30 秒循环重开 / 开播点一次讲解+之后每 30 分钟讲解 / 每 15 分钟查违规，共 %ld 次，点「一键开播」开始(自动关面板)——测稳定后把 kSNTestMode 改回 NO 即切正式版时间%@",
                 (long)self.loopLeft, self.fused ? @"（当前已熔断）" : @""]);
     SNWriteLog(hidOK
         ? @"【HID真实触摸通道就绪】点击改用系统级 IOHIDEvent，iOS 自行生成真实 UITouch，可过 Lynx 底层校验；每步点击会打「HID真实触摸已发」"
@@ -871,7 +871,7 @@ static void SNWriteLog(NSString *line) {
     // 左上角标题（带版本号水印，方便肉眼确认装的是不是最新版）
     UILabel *title = [[UILabel alloc] init];
     title.tag = 100;
-    title.text = @"一键开播 · 定时下播  v1238（正式功能·测试时间）";
+    title.text = @"一键开播 · 定时下播  v1239（正式功能·测试时间）";
     title.font = [UIFont boldSystemFontOfSize:14];
     title.textColor = [UIColor colorWithRed:0.35 green:0.38 blue:0.44 alpha:1];
     [panel addSubview:title];
@@ -1668,8 +1668,8 @@ static void SNWriteLog(NSString *line) {
     // 用户不用发日志、看一眼右上角就能确认是否只剩 1 份新版在运行。
     NSInteger dc = SNSimnoteDylibCount();
     NSString *prefix = dc > 1
-        ? [NSString stringWithFormat:@"⚠%ld份 v1238 ", (long)dc]
-        : @"v1238 ";
+        ? [NSString stringWithFormat:@"⚠%ld份 v1239 ", (long)dc]
+        : @"v1239 ";
     NSString *txt = [prefix stringByAppendingString:[self miniStatusText]];
     if (![txt isEqualToString:[self.iconBtn titleForState:UIControlStateNormal]]) {
         [self.iconBtn setTitle:txt forState:UIControlStateNormal];
@@ -4468,8 +4468,14 @@ static void SNWriteLog(NSString *line) {
 - (void)tapAtPoint:(CGPoint)point {
     UIWindow *win = [self baseWindow];   // 明确排除悬浮窗口，避免误点到浮层
     if (!win) return;
-    // v1237：点击落点若落在 dycj/VcamTang 浮层窗口内，直接放弃——点它只会误触别人的按钮
-    //        （相册/镜像/直连/旋转/内录/恢复），还会被它的窗口拦截导致 SN 自己的点击也无效。
+    // v1239（回归修复）：v1237 曾对「落点落在 dycj/VcamTang 浮层窗口内」一刀切放弃点击，
+    //        但 dycj 浮层窗口 frame {{82,121.67},{300,420}} 正好盖住添加商品第一步「直播商品集」(97,134)
+    //        等 TikTok 正常按钮，导致连添加商品都卡死。改为：发点击瞬间临时隐藏 dycj 浮层窗口，
+    //        让 HID 真触摸穿透到 TikTok 真实按钮，0.35 秒后恢复浮层（dycj 后台直连/内录不受影响）。
+    NSMutableArray<UIWindow *> *dycjWins = [NSMutableArray array];
+    NSMutableArray<NSNumber *> *dycjHidden = [NSMutableArray array];
+    NSMutableArray<NSNumber *> *dycjAlpha = [NSMutableArray array];
+    BOOL pointInDycj = NO;
     for (UIWindow *w in UIApplication.sharedApplication.windows) {
         if (w == win || w.hidden || w.alpha < 0.01) continue;
         NSString *cn = NSStringFromClass(w.class);
@@ -4481,12 +4487,27 @@ static void SNWriteLog(NSString *line) {
             }
         }
         if (!isDycj) continue;
+        [dycjWins addObject:w];
+        [dycjHidden addObject:@(w.hidden)];
+        [dycjAlpha addObject:@(w.alpha)];
         CGRect f = [w convertRect:w.bounds toWindow:win];
-        if (CGRectContainsPoint(f, point)) {
-            SNWriteLog([NSString stringWithFormat:@"【v1237 避开 dycj 浮层】目标点(%.0f,%.0f)落在 %@ 内，放弃本次点击（请把 dycj 面板收起或改用双按钮版）",
-                        point.x, point.y, cn]);
-            return;
-        }
+        if (CGRectContainsPoint(f, point)) pointInDycj = YES;
+        w.hidden = YES;
+        w.alpha = 0;
+    }
+    if (dycjWins.count) {
+        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.35 * NSEC_PER_SEC)),
+                       dispatch_get_main_queue(), ^{
+            for (NSUInteger k = 0; k < dycjWins.count; k++) {
+                UIWindow *w = dycjWins[k];
+                w.hidden = [dycjHidden[k] boolValue];
+                w.alpha = [dycjAlpha[k] floatValue];
+            }
+        });
+    }
+    if (pointInDycj) {
+        SNWriteLog([NSString stringWithFormat:@"【v1239 穿透 dycj 浮层】目标点(%.0f,%.0f)落在 dycj 浮层内，已临时隐藏浮层照常点击（0.35秒后恢复，直连/内录不受影响）",
+                    point.x, point.y]);
     }
     // 点击落点若被自己的浮层/日志窗口挡住，整个点击过程都隐藏浮层，保证点到 TikTok 真实界面
     BOOL ih = self.iconBtn.hidden, ph = self.panel.hidden, lh = self.logPanel.hidden;
