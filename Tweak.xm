@@ -503,6 +503,29 @@ static CGPoint const kSNPointOutside  = {0.30, 0.22};
 //   若日后要启用滑块/新粉丝横幅/收件箱退回/dycj 穿透等分支，把此开关改 NO 即可。
 static const BOOL snV1234ClickBaseline = YES;
 
+// v1243：打开 TikTok 自启动即自动点「一键开播」，无需先手动点过一次、也无需远程守护配合。
+//   配合远程守护（强杀→冷启动 TikTok）即实现「远程重启 → 自动开播」全链路无人值守。
+//   唯一例外：违规熔断后为安全不自动开播（self.fused 从 kSNFusedKey 载入），须手动重新启用。
+//   若想临时关闭自启动、回到手动点开播，把此开关改 NO 即可。
+static const BOOL snAutoStartOnLaunch = YES;
+
+// v1244：倒计时浮条位置（0=左上 1=右上 2=左下 3=右下），默认 0=左上，
+//   避开右上角其它插件的悬浮球（实测与黄色盾牌悬浮按钮重叠、点浮条会误触）。
+//   长按浮条可循环切换角落，存 NSUserDefaults 记住。
+static NSString * const kSNMiniBarPosKey = @"sn_minibar_pos";
+static BOOL snLongPressFired = NO;   // 长按移位后抑制随后的 togglePanel 误触
+static NSInteger SNMiniBarCorner(void) {
+    NSInteger c = [NSUserDefaults.standardUserDefaults integerForKey:kSNMiniBarPosKey];
+    if (c < 0 || c > 3) c = 0;
+    return c;
+}
+static CGRect SNMiniBarFrame(CGFloat w, CGFloat h, CGFloat bw) {
+    NSInteger c = SNMiniBarCorner();
+    CGFloat x = (c == 1 || c == 3) ? (w - bw - 12) : 12;
+    CGFloat y = (c >= 2) ? (h - 60) : (h * 0.22);
+    return CGRectMake(x, y, bw, 28);
+}
+
 // 违规关键词（出现即熔断）—— 中/英/泰三语
 // v1232：补全「限流/封禁/送礼物功能被封禁/被停用/重制内容/预录制/抄袭内容」等处罚弹窗，
 //        2241/2252 日志证实：22:38:03 起 TikTok 弹「送礼物功能被封禁，且直播被限流」
@@ -853,7 +876,7 @@ static void SNWriteLog(NSString *line) {
                                                userInfo:nil repeats:YES];
     NSInteger dylibCnt = SNSimnoteDylibCount();
     BOOL hidOK = SNInitHIDSymbols();
-    SNWriteLog(@"【v1242 点击基线对齐 v1234】坐标常量 21/21 与真机验证过的 v1234 完全一致、一字未改；默认关闭 v1235~v1241 中会额外触发点击/拟人滑动/临时隐藏 dycj 浮层的分支(snV1234ClickBaseline=YES)，点击行为回归 v1234，仅保留 v1237 成就弹窗自动关闭修复(新成就已解锁/你的直播总时长/此刻！→点底部「关闭」)");
+    SNWriteLog(@"【v1245 横条极简靠左 + 打开即自动开播 + v1234 点击基线】坐标常量 21/21 与真机验证过的 v1234 完全一致、一字未改；默认关闭 v1235~v1241 中会额外触发点击/拟人滑动/临时隐藏 dycj 浮层的分支(snV1234ClickBaseline=YES)，点击行为回归 v1234，仅保留 v1237 成就弹窗自动关闭修复(新成就已解锁/你的直播总时长/此刻！→点底部「关闭」)；snAutoStartOnLaunch=YES：打开 TikTok 自启动即自动点「一键开播」，无需手动点、无需远程守护配合，配合远程守护重启即实现「远程重启→自动开播」全链路，违规熔断后为安全不自动开；v1245 横条默认左上角、去掉版本号/测字/剩余次数/倒计时，仅留 2~5 字状态、宽约 58~110，绝不伸到右边其它插件悬浮球，长按可换角");
     SNWriteLog([NSString stringWithFormat:@"【v1241 正式版全套功能·当前用测试版时间连测】新增常亮保活(持有显示唤醒断言+idleTimerDisabled，自动运行期间屏幕常亮不自动锁屏，配合远程守护的唤醒兜底)+重进自动续播(点过一键开播后，TikTok 被关掉重进 3 秒自动点一键开播恢复循环；手动停止/违规熔断则不自动开)+修复添加商品卡住(v1237 的 dycj 浮层整窗放弃点击改为临时隐藏浮层穿透点击，直播商品集/圆圈/全部添加不再被误拦)+面板精简(隐藏下播时间/重开等待/循环次数三行设置，仅保留开播/停止/日志/采集按钮，默认值不变)+HID真实触摸+讲解未生效自动重试+迷路强制退回主页(回到首页即点+重走)+系统级电量不足弹窗自动点关闭+直播成就弹窗自动点关闭不误熔断+下播激励成就全屏弹窗(新成就已解锁/你的直播，成就/你的直播总时长)自动点关闭不再卡循环+误进付费推广页紧急退回+误进收件箱页紧急退回+新粉丝关注/通知横幅自动关闭不挡按钮+停止全部 全部已启用；时间：10 秒开播 / 115 分钟(1小时55分)下播 / 下播后 30 秒循环重开 / 开播点一次讲解+之后每 30 分钟讲解 / 每 15 分钟查违规，共 %ld 次，点「一键开播」开始(自动关面板)——测稳定后把 kSNTestMode 改回 NO 即切正式版时间%@",
                 (long)self.loopLeft, self.fused ? @"（当前已熔断）" : @""]);
     SNWriteLog(hidOK
@@ -865,28 +888,29 @@ static void SNWriteLog(NSString *line) {
     } else {
         SNWriteLog([NSString stringWithFormat:@"注入自检正常：进程内仅 %ld 份 simnote dylib", (long)dylibCnt]);
     }
-    // v1240：TikTok 被关掉重进后，若上次是「一键开播运行中」且未熔断/未手动停止，
-    //        自动帮用户点一下「一键开播」恢复循环，无需再手动点（外部软件杀进程→重开即可）。
+    // v1243：打开 TikTok 自启动即自动点「一键开播」，无需先手动点过、无需远程守护配合；
+    //        远程守护强杀→冷启动 TikTok 后也会自动开播，违规熔断时不自动开。
     [self snAutoResumeIfNeeded];
 }
 
-// v1240：重进 TikTok 自动续播。
+// v1240→v1243：打开 TikTok 自启动即自动点「一键开播」。
 //        只在本次进程第一次 scheduleScan 时评估一次；延迟 3 秒等首页加载出来再触发，
-//        避免抢在 TikTok 启动页上点。熔断/手动停止时绝不自动开播（尊重「违规中·循环停止」）。
+//        避免抢在 TikTok 启动页上点。v1243 去掉了「上次必须手动点过一键开播」的前提，
+//        只要没处于违规熔断(self.fused)就自动开播，无需用户点任何按钮、也无需远程守护配合。
+//        违规熔断后为安全不自动开播（尊重「违规中·循环停止」，须手动重新启用）。
 - (void)snAutoResumeIfNeeded {
     if (self.didAutoResume) return;
     self.didAutoResume = YES;
-    BOOL want = [NSUserDefaults.standardUserDefaults boolForKey:kSNAutoResumeKey];
-    if (!want || self.fused) {
-        SNWriteLog([NSString stringWithFormat:@"【重进启动】未开启自动续播或上次已熔断/手动停止（want=%d, fused=%d），等待手动点「一键开播」",
-                    want, self.fused]);
+    if (!snAutoStartOnLaunch || self.fused) {
+        SNWriteLog([NSString stringWithFormat:@"【v1243 自启动】未开启自启动或上次违规熔断（snAutoStartOnLaunch=%d, fused=%d），等待手动点「一键开播」",
+                    snAutoStartOnLaunch, self.fused]);
         return;
     }
-    SNWriteLog(@"【v1240 重进自动续播】检测到上次处于一键开播运行中，3 秒后自动点「一键开播」恢复循环（无需手动操作）");
+    SNWriteLog(@"【v1243 自启动开播】打开 TikTok 自动开播已开启，3 秒后自动点「一键开播」（无需手动点、无需远程指令）");
     dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(3.0 * NSEC_PER_SEC)),
                    dispatch_get_main_queue(), ^{
         if (self.fused || self.stoppedByUser) return;   // 这 3 秒内若被熔断/停止则不抢跑
-        // 重进后用户未点开面板，输入框还是空的；按上次保存的设置填好，再点一键开播
+        // 启动后用户未点开面板，输入框还是空的；按上次保存的设置填好，再点一键开播
         [self ensureOverlay];
         NSUserDefaults *d = NSUserDefaults.standardUserDefaults;
         double hour = [d doubleForKey:kSNCloseHourKey];
@@ -897,7 +921,7 @@ static void SNWriteLog(NSString *line) {
         self.reopenField.text = rw > 0 ? [NSString stringWithFormat:@"%g", rw] : @"";
         self.loopField.text = [NSString stringWithFormat:@"%ld", (long)kSNDefaultLoopCount]; // 每次重开回到 99 次
         [self startOneClickOpen];
-        SNWriteLog(@"【重进自动续播】已自动执行「一键开播」，重新开始自动循环");
+        SNWriteLog(@"【v1243 自启动开播】已自动执行「一键开播」，开始自动循环");
     });
 }
 
@@ -932,6 +956,10 @@ static void SNWriteLog(NSString *line) {
     [icon setTitle:@"SN 待机" forState:UIControlStateNormal];
     [icon setTitleColor:[UIColor whiteColor] forState:UIControlStateNormal];
     [icon addTarget:self action:@selector(togglePanel) forControlEvents:UIControlEventTouchUpInside];
+    // v1244：长按浮条 0.6 秒循环切换角落（左上→右上→左下→右下），避开其它插件悬浮球
+    UILongPressGestureRecognizer *lp = [[UILongPressGestureRecognizer alloc] initWithTarget:self action:@selector(miniBarLongPressed:)];
+    lp.minimumPressDuration = 0.6;
+    [icon addGestureRecognizer:lp];
     [win addSubview:icon];
     self.iconBtn = icon;
 
@@ -950,7 +978,7 @@ static void SNWriteLog(NSString *line) {
     // 左上角标题（带版本号水印，方便肉眼确认装的是不是最新版）
     UILabel *title = [[UILabel alloc] init];
     title.tag = 100;
-    title.text = @"一键开播 · 定时下播  v1242（v1234点击基线+成就弹窗修复）";
+    title.text = @"一键开播 · 定时下播  v1245（横条极简+自启动开播）";
     title.font = [UIFont boldSystemFontOfSize:14];
     title.textColor = [UIColor colorWithRed:0.35 green:0.38 blue:0.44 alpha:1];
     [panel addSubview:title];
@@ -1192,8 +1220,8 @@ static void SNWriteLog(NSString *line) {
     CGFloat w = win.bounds.size.width;
     CGFloat h = win.bounds.size.height;
 
-    // 常驻倒计时浮条：右侧靠上，宽高由 refreshMiniBar 按文字自适应
-    self.iconBtn.frame = CGRectMake(w - 146, h * 0.22, 134, 28);
+    // 常驻倒计时浮条：默认左上（避开右上角其它插件悬浮球），长按可换角落，宽高由 refreshMiniBar 按文字自适应
+    self.iconBtn.frame = SNMiniBarFrame(w, h, 134);
 
     // 面板：居中，宽 w-40，高 400（v1238 隐藏三行设置后大幅收窄，只留状态 + 开播/停止按钮 + 采集开关 + 诊断 + 日志入口）
     CGFloat pw = w - 40;
@@ -1708,60 +1736,40 @@ static void SNWriteLog(NSString *line) {
     return @"已停止\n点「▶ 一键开播」再次开始";
 }
 
-// 收起态胶囊浮条的一行短文案：每秒刷新，让人一眼看到程序在跑、距离下次开播/下播还有多久
+// v1245：收起态胶囊浮条极简短文案（去掉版本号/「测」字/剩余次数/倒计时，
+//   只留 2~5 字状态，靠左上不和右边其它插件悬浮球重叠，也不干扰自动落点）。
 - (NSString *)miniStatusText {
-    NSString *tag = kSNTestMode ? @"测" : @"";
-    if (self.stoppedByUser) return @"■ 已手动停止 · 点此开播";
-    if (self.fused) return @"⛔ 已熔断 · 点开重启";
-    NSDate *now = [NSDate date];
-    if (self.pendingOpenDate) {
-        NSTimeInterval r = [self.pendingOpenDate timeIntervalSinceDate:now];
-        return [NSString stringWithFormat:@"%@ 即将开播 %.0fs", tag, r > 0 ? ceil(r) : 0];
-    }
-    if (self.adaptiveMode) {
-        return [NSString stringWithFormat:@"%@ 自动开播中 · 剩%ld次", tag, (long)self.loopLeft];
-    }
-    if (self.explainPhase > 0) return [NSString stringWithFormat:@"%@ 商品讲解中", tag];
-    if (self.chain.count > 0) {
-        return [NSString stringWithFormat:@"%@ 正在下播 %ld/%lu", tag, (long)self.stepIndex + 1,
-                (unsigned long)self.chain.count];
-    }
-    if (self.nextIsClose && self.nextFireDate) {
-        NSTimeInterval r = [self.nextFireDate timeIntervalSinceDate:now];
-        return r > 0 ? [NSString stringWithFormat:@"%@ 直播中 · 下播 %@", tag, [self formatRemain:r]]
-                     : [NSString stringWithFormat:@"%@ 准备下播…", tag];
-    }
-    // 下播完成、等待循环重开：这是用户最关心的「距离下次开播还有多久」
-    if (self.loopLeft > 0 && self.nextFireDate) {
-        NSTimeInterval r = [self.nextFireDate timeIntervalSinceDate:now];
-        return r > 0 ? [NSString stringWithFormat:@"%@ 距下次开播 %@", tag, [self formatRemain:r]]
-                     : [NSString stringWithFormat:@"%@ 即将循环开播…", tag];
-    }
-    return @"SN 待机 · 点此开播";
+    if (self.stoppedByUser) return @"已停止";
+    if (self.fused) return @"已熔断";
+    if (self.pendingOpenDate) return @"即将开播";
+    if (self.adaptiveMode) return @"自动中";
+    if (self.explainPhase > 0) return @"讲解中";
+    if (self.chain.count > 0) return @"下播中";
+    if (self.nextIsClose && self.nextFireDate) return @"直播中";
+    if (self.loopLeft > 0 && self.nextFireDate) return @"待开播";
+    return @"SN 待机";
 }
 
 // 每秒刷新胶囊浮条文字与自适应宽度（心跳里调用，纯 UI，不抓屏不 OCR）
 - (void)refreshMiniBar {
     if (!self.iconBtn || self.iconBtn.hidden) return;
-    // 常驻显示版本 + 注入份数：重复注入多个 dylib 时直接打「⚠N份」并标红，
-    // 用户不用发日志、看一眼右上角就能确认是否只剩 1 份新版在运行。
+    // v1245：横条不再显示版本号/「测」/剩余次数；仅重复注入多个 dylib 时打「⚠N份」并标红提示，
+    //   正常只显示极简状态（2~5字），宽约 70~90，靠左上绝不伸到右边其它插件悬浮球。
     NSInteger dc = SNSimnoteDylibCount();
     NSString *prefix = dc > 1
-        ? [NSString stringWithFormat:@"⚠%ld份 v1242 ", (long)dc]
-        : @"v1242 ";
+        ? [NSString stringWithFormat:@"⚠%ld份 ", (long)dc]
+        : @"";
     NSString *txt = [prefix stringByAppendingString:[self miniStatusText]];
     if (![txt isEqualToString:[self.iconBtn titleForState:UIControlStateNormal]]) {
         [self.iconBtn setTitle:txt forState:UIControlStateNormal];
     }
-    CGFloat bw = [txt sizeWithAttributes:@{NSFontAttributeName: self.iconBtn.titleLabel.font}].width + 24;
-    if (bw < 90) bw = 90;
-    if (bw > 240) bw = 240;
+    CGFloat bw = [txt sizeWithAttributes:@{NSFontAttributeName: self.iconBtn.titleLabel.font}].width + 18;
+    if (bw < 58) bw = 58;
+    if (bw > 110) bw = 110;
     UIView *sup = self.iconBtn.superview;
     CGFloat w = sup ? sup.bounds.size.width : [UIScreen mainScreen].bounds.size.width;
-    CGRect f = self.iconBtn.frame;
-    f.size = CGSizeMake(bw, 28);
-    f.origin.x = w - bw - 12;
-    self.iconBtn.frame = f;
+    CGFloat h = sup ? sup.bounds.size.height : [UIScreen mainScreen].bounds.size.height;
+    self.iconBtn.frame = SNMiniBarFrame(w, h, bw);
     // 重复注入 / 熔断 红色，运行中绿色，其余黑色，一眼分辨程序死活与是否装对
     if (dc > 1 || self.fused) {
         self.iconBtn.backgroundColor = [[UIColor colorWithRed:0.85 green:0.20 blue:0.20 alpha:1] colorWithAlphaComponent:0.82];
@@ -1813,7 +1821,23 @@ static void SNWriteLog(NSString *line) {
 
 #pragma mark - 小图标 / 面板交互
 
+// v1244：长按浮条循环切换角落（左上→右上→左下→右下），避开其它插件悬浮球
+- (void)miniBarLongPressed:(UILongPressGestureRecognizer *)g {
+    if (g.state != UIGestureRecognizerStateBegan) return;
+    snLongPressFired = YES;
+    NSInteger c = (SNMiniBarCorner() + 1) % 4;
+    [NSUserDefaults.standardUserDefaults setInteger:c forKey:kSNMiniBarPosKey];
+    [NSUserDefaults.standardUserDefaults synchronize];
+    [self refreshMiniBar];
+    NSArray *names = @[@"左上", @"右上", @"左下", @"右下"];
+    SNWriteLog([NSString stringWithFormat:@"【v1244 浮条移位】长按已把倒计时浮条移到「%@」角，避开其它插件悬浮球；再长按可继续换角", names[c]]);
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.5 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+        snLongPressFired = NO;
+    });
+}
+
 - (void)togglePanel {
+    if (snLongPressFired) return;   // v1244：长按移位后松手不误开面板
     [self ensureOverlay];
     BOOL willOpen = self.panel.hidden;
     self.panel.hidden = !willOpen;
