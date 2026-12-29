@@ -494,6 +494,15 @@ static CGPoint const kSNPointSysLowClose = {0.30, 0.57};
 static CGPoint const kSNPointBag      = {0.58, 0.935};
 static CGPoint const kSNPointOutside  = {0.30, 0.22};
 
+// v1242（v1234 点击基线 + 成就弹窗修复）：
+//   真机对比确认：v1234（simnote_automation(53).dylib）点击位置准、能跑通；
+//   v1235~v1241 新增的若干「会额外触发点击/拟人滑动/临时隐藏 dycj 浮层」分支，
+//   在某些真机界面上会误触发、导致「点了没反应、画面跳到别处」。
+//   本开关=YES 时，点击/坐标行为完全对齐已验证的 v1234，只保留 v1237 的成就弹窗
+//   自动关闭修复（词表补齐 + snTapModalCloseWithItems 点底部「关闭」）。
+//   若日后要启用滑块/新粉丝横幅/收件箱退回/dycj 穿透等分支，把此开关改 NO 即可。
+static const BOOL snV1234ClickBaseline = YES;
+
 // 违规关键词（出现即熔断）—— 中/英/泰三语
 // v1232：补全「限流/封禁/送礼物功能被封禁/被停用/重制内容/预录制/抄袭内容」等处罚弹窗，
 //        2241/2252 日志证实：22:38:03 起 TikTok 弹「送礼物功能被封禁，且直播被限流」
@@ -844,6 +853,7 @@ static void SNWriteLog(NSString *line) {
                                                userInfo:nil repeats:YES];
     NSInteger dylibCnt = SNSimnoteDylibCount();
     BOOL hidOK = SNInitHIDSymbols();
+    SNWriteLog(@"【v1242 点击基线对齐 v1234】坐标常量 21/21 与真机验证过的 v1234 完全一致、一字未改；默认关闭 v1235~v1241 中会额外触发点击/拟人滑动/临时隐藏 dycj 浮层的分支(snV1234ClickBaseline=YES)，点击行为回归 v1234，仅保留 v1237 成就弹窗自动关闭修复(新成就已解锁/你的直播总时长/此刻！→点底部「关闭」)");
     SNWriteLog([NSString stringWithFormat:@"【v1241 正式版全套功能·当前用测试版时间连测】新增常亮保活(持有显示唤醒断言+idleTimerDisabled，自动运行期间屏幕常亮不自动锁屏，配合远程守护的唤醒兜底)+重进自动续播(点过一键开播后，TikTok 被关掉重进 3 秒自动点一键开播恢复循环；手动停止/违规熔断则不自动开)+修复添加商品卡住(v1237 的 dycj 浮层整窗放弃点击改为临时隐藏浮层穿透点击，直播商品集/圆圈/全部添加不再被误拦)+面板精简(隐藏下播时间/重开等待/循环次数三行设置，仅保留开播/停止/日志/采集按钮，默认值不变)+HID真实触摸+讲解未生效自动重试+迷路强制退回主页(回到首页即点+重走)+系统级电量不足弹窗自动点关闭+直播成就弹窗自动点关闭不误熔断+下播激励成就全屏弹窗(新成就已解锁/你的直播，成就/你的直播总时长)自动点关闭不再卡循环+误进付费推广页紧急退回+误进收件箱页紧急退回+新粉丝关注/通知横幅自动关闭不挡按钮+停止全部 全部已启用；时间：10 秒开播 / 115 分钟(1小时55分)下播 / 下播后 30 秒循环重开 / 开播点一次讲解+之后每 30 分钟讲解 / 每 15 分钟查违规，共 %ld 次，点「一键开播」开始(自动关面板)——测稳定后把 kSNTestMode 改回 NO 即切正式版时间%@",
                 (long)self.loopLeft, self.fused ? @"（当前已熔断）" : @""]);
     SNWriteLog(hidOK
@@ -940,7 +950,7 @@ static void SNWriteLog(NSString *line) {
     // 左上角标题（带版本号水印，方便肉眼确认装的是不是最新版）
     UILabel *title = [[UILabel alloc] init];
     title.tag = 100;
-    title.text = @"一键开播 · 定时下播  v1241（正式功能·测试时间）";
+    title.text = @"一键开播 · 定时下播  v1242（v1234点击基线+成就弹窗修复）";
     title.font = [UIFont boldSystemFontOfSize:14];
     title.textColor = [UIColor colorWithRed:0.35 green:0.38 blue:0.44 alpha:1];
     [panel addSubview:title];
@@ -1737,8 +1747,8 @@ static void SNWriteLog(NSString *line) {
     // 用户不用发日志、看一眼右上角就能确认是否只剩 1 份新版在运行。
     NSInteger dc = SNSimnoteDylibCount();
     NSString *prefix = dc > 1
-        ? [NSString stringWithFormat:@"⚠%ld份 v1241 ", (long)dc]
-        : @"v1241 ";
+        ? [NSString stringWithFormat:@"⚠%ld份 v1242 ", (long)dc]
+        : @"v1242 ";
     NSString *txt = [prefix stringByAppendingString:[self miniStatusText]];
     if (![txt isEqualToString:[self.iconBtn titleForState:UIControlStateNormal]]) {
         [self.iconBtn setTitle:txt forState:UIControlStateNormal];
@@ -3207,8 +3217,9 @@ static void SNWriteLog(NSString *line) {
                         }
                         // v1237：剔除 dycj/VcamTang 浮层面板上的按钮文字（相册/镜像/直连/旋转/内录/恢复），
                         //        否则会被当成 TikTok 页面触发「新页面」与「迷路强制退回主页」去点它的浮层。
-                        BOOL dycjOn = [weakSelf snHasDycjOverlayWindow];
-                        if (!dycjOn) {
+                        // v1242：v1234 点击基线模式下不做 dycj OCR 剔除（v1234 无此逻辑、已验证能跑通）
+                        BOOL dycjOn = snV1234ClickBaseline ? NO : [weakSelf snHasDycjOverlayWindow];
+                        if (!snV1234ClickBaseline && !dycjOn) {
                             NSMutableString *tmp = [NSMutableString string];
                             for (NSDictionary *i in clean) { NSString *t = i[@"text"]; if (t) [tmp appendString:t]; }
                             for (NSString *w in SNDycjPanelStrongWords()) {
@@ -3351,7 +3362,8 @@ static void SNWriteLog(NSString *line) {
 
     // 0.2) v1236 滑块/图形验证码：本地缺口识别 + 拟人 HID 滑动自动过关（不联网、不需卡密）。
     //      滑块弹窗会模态挡住所有正常操作，必须最优先处理；过完再继续开播/讲解/下播链。
-    if ([self text:joined containsAny:SNSliderWords()]) {
+    //      v1242：v1234 点击基线模式下关闭（拟人 HID 长距离滑动会误触发「画面跳到别处」）。
+    if (!snV1234ClickBaseline && [self text:joined containsAny:SNSliderWords()]) {
         if ([self snHandleSliderWithImage:self.lastCapturedImage text:joined size:size]) {
             [self refreshPanelInfo];
             return;
@@ -3407,7 +3419,9 @@ static void SNWriteLog(NSString *line) {
 
     // 0.55) v1237 误入「收件箱 / 消息」页紧急退回（2216 日志 14:08:38 下播后误进收件箱页）：
     //       只点左上 X/< 退回，绝不点页面里的「创建/2026回顾」等入口。
-    if ([self text:joined containsAny:SNInboxPageWords()] &&
+    //      v1242：v1234 点击基线模式下关闭（避免误命中后多点左上 X 导致画面跳转）。
+    if (!snV1234ClickBaseline &&
+        [self text:joined containsAny:SNInboxPageWords()] &&
         ![self text:joined containsAny:@[@"首页", @"推荐", @"关注", @"粉丝"]]) {
         if (self.lastInboxExitTime &&
             [[NSDate date] timeIntervalSinceDate:self.lastInboxExitTime] < 6.0) return;
@@ -3430,7 +3444,9 @@ static void SNWriteLog(NSString *line) {
     //      直播结束页叠加新粉丝关注卡片 + 横幅通知，HID 真触摸落在横幅上导致按钮点不到、下播链/重开卡住。
     //      命中关注/通知特征且非真违规时，只点明确的「关闭/知道了/X/<」清掉遮挡，
     //      绝不点「查看/关注/查看主页」以免跳转；带 4 秒节流防连点，找不到明确关闭按钮就不盲点。
-    if ([self text:joined containsAny:SNFollowNoticeWords()] &&
+    //      v1242：v1234 点击基线模式下关闭（避免误命中「关注/新粉丝」后多点关闭导致画面跳转）。
+    if (!snV1234ClickBaseline &&
+        [self text:joined containsAny:SNFollowNoticeWords()] &&
         ![self text:joined containsAny:SNStrongViolationWords()]) {
         if (self.lastFollowNoticeTime &&
             [[NSDate date] timeIntervalSinceDate:self.lastFollowNoticeTime] < 4.0) return;
@@ -4552,7 +4568,10 @@ static void SNWriteLog(NSString *line) {
     NSMutableArray<NSNumber *> *dycjHidden = [NSMutableArray array];
     NSMutableArray<NSNumber *> *dycjAlpha = [NSMutableArray array];
     BOOL pointInDycj = NO;
+    // v1242：v1234 点击基线模式下完全不碰 dycj 浮层窗口（v1234 正是这样跑通的），
+    //        避免每次点击临时隐藏/恢复浮层造成画面闪跳与落点变化。
     for (UIWindow *w in UIApplication.sharedApplication.windows) {
+        if (snV1234ClickBaseline) break;  // v1234 点击基线：完全不碰 dycj 浮层窗口
         if (w == win || w.hidden || w.alpha < 0.01) continue;
         NSString *cn = NSStringFromClass(w.class);
         BOOL isDycj = [cn containsString:@"VCam"] || [cn containsString:@"Vcam"];
