@@ -69,7 +69,38 @@ static SEL snHIDEnqueueSel = NULL;
 static uint32_t snHIDCallbackID = 0;
 static NSInteger snHIDTapCount = 0;
 
-static void SNWriteLog(NSString *line);  // 前向声明，供启动期 HID 符号自检打诊断
+static void SNWriteLog(NSString *line);  // 前向声明，供启动期 HID 符号自检/常亮保活打诊断
+
+// v1241：常亮保活（主保险）—— 持有 IOKit 显示唤醒断言 + 禁止自动休眠，
+// 让 TikTok 在前台自动运行期间屏幕始终点亮、系统不自动锁屏。
+// 用 IOPMAssertionCreateWithName（公开 API，非私有符号，无需特殊 entitlement），
+// dlsym 动态取，零链接依赖、零编译风险。
+typedef int (*SNIOPMAssertionCreateWithNameFn)(CFStringRef, unsigned int, CFStringRef, unsigned int *);
+static SNIOPMAssertionCreateWithNameFn snIOPMCreateAssertion = NULL;
+static unsigned int snKeepAwakeAssertionID = 0;
+static BOOL snKeepAwakeLogged = NO;
+
+static void SNKeepScreenAwake(void) {
+    @try {
+        UIApplication *app = [UIApplication sharedApplication];
+        if (app && !app.idleTimerDisabled) app.idleTimerDisabled = YES;
+        if (!snIOPMCreateAssertion) {
+            void *io = dlopen("/System/Library/Frameworks/IOKit.framework/IOKit", RTLD_NOW);
+            if (io) snIOPMCreateAssertion = (SNIOPMAssertionCreateWithNameFn)dlsym(io, "IOPMAssertionCreateWithName");
+            if (!snIOPMCreateAssertion) snIOPMCreateAssertion = (SNIOPMAssertionCreateWithNameFn)dlsym(RTLD_DEFAULT, "IOPMAssertionCreateWithName");
+        }
+        if (snIOPMCreateAssertion && snKeepAwakeAssertionID == 0) {
+            // kIOPMAssertionTypePreventUserIdleDisplaySleep / kIOPMAssertionLevelOn(255)
+            int r = snIOPMCreateAssertion(CFSTR("PreventUserIdleDisplaySleep"), 255,
+                                          CFSTR("SNAutomationKeepAwake"), &snKeepAwakeAssertionID);
+            if (!snKeepAwakeLogged) {
+                snKeepAwakeLogged = YES;
+                SNWriteLog([NSString stringWithFormat:@"【v1241 常亮保活】显示唤醒断言 %@（r=%d），自动运行期间不自动锁屏",
+                            snKeepAwakeAssertionID ? @"已持有" : @"未取到", r]);
+            }
+        }
+    } @catch (NSException *e) {}
+}
 
 // 多路径取符号：优先全局符号表 RTLD_DEFAULT（这些 C 符号常已被系统库加载），
 // 找不到再退回 dlopen 指定 framework 的句柄，避免单一路径失败导致整条通道作废。
@@ -438,6 +469,7 @@ static NSString * const kSNCloseMinKey  = @"sn_close_min";   // 下播分钟（�
 static NSString * const kSNReopenMinKey = @"sn_reopen_min";  // 下播后重开等待分钟（留空=随机1~5）
 static NSString * const kSNLoopLeftKey  = @"sn_loop_left";   // 剩余循环次数
 static NSString * const kSNFusedKey     = @"sn_fused";
+static NSString * const kSNAutoResumeKey = @"sn_auto_resume"; // v1240：上次是否处于「一键开播运行中」，TikTok 被关掉重进后自动续播
 
 // 生成 [lo, hi] 之间的随机整数（用于默认分钟随机）
 static double SNRandRange(double lo, double hi) {
@@ -664,6 +696,7 @@ static void SNWriteLog(NSString *line) {
 @property (nonatomic, strong) NSDate  *nextFireDate;    // 下一次关播/重开时刻
 @property (nonatomic, assign) BOOL     nextIsClose;     // YES=下一次关播, NO=下一次重开
 @property (nonatomic, assign) BOOL     fused;           // 违规熔断标志
+@property (nonatomic, assign) BOOL     didAutoResume;   // v1240：本次启动是否已自动续播过（防重复）
 @property (nonatomic, assign) BOOL     fuseAfterClose;  // 违规下播完成后是否熔断
 @property (nonatomic, strong) NSArray<NSDictionary *> *chain;
 @property (nonatomic, assign) BOOL     adaptiveMode;      // YES=重开用「文字识别自适应」引擎
@@ -767,6 +800,7 @@ static void SNWriteLog(NSString *line) {
 - (BOOL)snHasDycjOverlayWindow;                                   // v1237：屏幕上是否叠着 dycj/VcamTang 浮层窗口
 - (NSArray<NSDictionary *> *)snFilterDycjItems:(NSArray<NSDictionary *> *)items; // v1237：剔除 dycj 面板按钮
 - (BOOL)snTapModalCloseWithItems:(NSArray<NSDictionary *> *)items size:(CGSize)size reason:(NSString *)reason; // v1237：点弹窗「关闭」
+- (void)snAutoResumeIfNeeded;   // v1240：TikTok 被关掉重进后自动点「一键开播」续播
 @end
 
 @implementation SNAutomationEngine
@@ -803,13 +837,14 @@ static void SNWriteLog(NSString *line) {
 - (void)scheduleScan {
     if (self.timer.valid) return;
     if (!self.cycleStart) self.cycleStart = [NSDate date];
+    SNKeepScreenAwake();
     [self ensureOverlay];
     self.timer = [NSTimer scheduledTimerWithTimeInterval:kSNHeartbeat
                                                  target:self selector:@selector(scanOnce)
                                                userInfo:nil repeats:YES];
     NSInteger dylibCnt = SNSimnoteDylibCount();
     BOOL hidOK = SNInitHIDSymbols();
-    SNWriteLog([NSString stringWithFormat:@"【v1239 正式版全套功能·当前用测试版时间连测】修复添加商品卡住(v1237 的 dycj 浮层整窗放弃点击改为临时隐藏浮层穿透点击，直播商品集/圆圈/全部添加不再被误拦)+面板精简(隐藏下播时间/重开等待/循环次数三行设置，仅保留开播/停止/日志/采集按钮，默认值不变)+HID真实触摸+讲解未生效自动重试+迷路强制退回主页(回到首页即点+重走)+系统级电量不足弹窗自动点关闭+直播成就弹窗自动点关闭不误熔断+下播激励成就全屏弹窗(新成就已解锁/你的直播，成就/你的直播总时长)自动点关闭不再卡循环+误进付费推广页紧急退回+误进收件箱页紧急退回+新粉丝关注/通知横幅自动关闭不挡按钮+停止全部 全部已启用；时间：10 秒开播 / 115 分钟(1小时55分)下播 / 下播后 30 秒循环重开 / 开播点一次讲解+之后每 30 分钟讲解 / 每 15 分钟查违规，共 %ld 次，点「一键开播」开始(自动关面板)——测稳定后把 kSNTestMode 改回 NO 即切正式版时间%@",
+    SNWriteLog([NSString stringWithFormat:@"【v1241 正式版全套功能·当前用测试版时间连测】新增常亮保活(持有显示唤醒断言+idleTimerDisabled，自动运行期间屏幕常亮不自动锁屏，配合远程守护的唤醒兜底)+重进自动续播(点过一键开播后，TikTok 被关掉重进 3 秒自动点一键开播恢复循环；手动停止/违规熔断则不自动开)+修复添加商品卡住(v1237 的 dycj 浮层整窗放弃点击改为临时隐藏浮层穿透点击，直播商品集/圆圈/全部添加不再被误拦)+面板精简(隐藏下播时间/重开等待/循环次数三行设置，仅保留开播/停止/日志/采集按钮，默认值不变)+HID真实触摸+讲解未生效自动重试+迷路强制退回主页(回到首页即点+重走)+系统级电量不足弹窗自动点关闭+直播成就弹窗自动点关闭不误熔断+下播激励成就全屏弹窗(新成就已解锁/你的直播，成就/你的直播总时长)自动点关闭不再卡循环+误进付费推广页紧急退回+误进收件箱页紧急退回+新粉丝关注/通知横幅自动关闭不挡按钮+停止全部 全部已启用；时间：10 秒开播 / 115 分钟(1小时55分)下播 / 下播后 30 秒循环重开 / 开播点一次讲解+之后每 30 分钟讲解 / 每 15 分钟查违规，共 %ld 次，点「一键开播」开始(自动关面板)——测稳定后把 kSNTestMode 改回 NO 即切正式版时间%@",
                 (long)self.loopLeft, self.fused ? @"（当前已熔断）" : @""]);
     SNWriteLog(hidOK
         ? @"【HID真实触摸通道就绪】点击改用系统级 IOHIDEvent，iOS 自行生成真实 UITouch，可过 Lynx 底层校验；每步点击会打「HID真实触摸已发」"
@@ -820,6 +855,40 @@ static void SNWriteLog(NSString *line) {
     } else {
         SNWriteLog([NSString stringWithFormat:@"注入自检正常：进程内仅 %ld 份 simnote dylib", (long)dylibCnt]);
     }
+    // v1240：TikTok 被关掉重进后，若上次是「一键开播运行中」且未熔断/未手动停止，
+    //        自动帮用户点一下「一键开播」恢复循环，无需再手动点（外部软件杀进程→重开即可）。
+    [self snAutoResumeIfNeeded];
+}
+
+// v1240：重进 TikTok 自动续播。
+//        只在本次进程第一次 scheduleScan 时评估一次；延迟 3 秒等首页加载出来再触发，
+//        避免抢在 TikTok 启动页上点。熔断/手动停止时绝不自动开播（尊重「违规中·循环停止」）。
+- (void)snAutoResumeIfNeeded {
+    if (self.didAutoResume) return;
+    self.didAutoResume = YES;
+    BOOL want = [NSUserDefaults.standardUserDefaults boolForKey:kSNAutoResumeKey];
+    if (!want || self.fused) {
+        SNWriteLog([NSString stringWithFormat:@"【重进启动】未开启自动续播或上次已熔断/手动停止（want=%d, fused=%d），等待手动点「一键开播」",
+                    want, self.fused]);
+        return;
+    }
+    SNWriteLog(@"【v1240 重进自动续播】检测到上次处于一键开播运行中，3 秒后自动点「一键开播」恢复循环（无需手动操作）");
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(3.0 * NSEC_PER_SEC)),
+                   dispatch_get_main_queue(), ^{
+        if (self.fused || self.stoppedByUser) return;   // 这 3 秒内若被熔断/停止则不抢跑
+        // 重进后用户未点开面板，输入框还是空的；按上次保存的设置填好，再点一键开播
+        [self ensureOverlay];
+        NSUserDefaults *d = NSUserDefaults.standardUserDefaults;
+        double hour = [d doubleForKey:kSNCloseHourKey];
+        self.closeHourField.text = hour > 0 ? [NSString stringWithFormat:@"%g", hour] : @"3";
+        double cm = [d doubleForKey:kSNCloseMinKey];
+        self.closeField.text = cm > 0 ? [NSString stringWithFormat:@"%g", cm] : @"";
+        double rw = [d doubleForKey:kSNReopenMinKey];
+        self.reopenField.text = rw > 0 ? [NSString stringWithFormat:@"%g", rw] : @"";
+        self.loopField.text = [NSString stringWithFormat:@"%ld", (long)kSNDefaultLoopCount]; // 每次重开回到 99 次
+        [self startOneClickOpen];
+        SNWriteLog(@"【重进自动续播】已自动执行「一键开播」，重新开始自动循环");
+    });
 }
 
 #pragma mark - 浮条 UI
@@ -871,7 +940,7 @@ static void SNWriteLog(NSString *line) {
     // 左上角标题（带版本号水印，方便肉眼确认装的是不是最新版）
     UILabel *title = [[UILabel alloc] init];
     title.tag = 100;
-    title.text = @"一键开播 · 定时下播  v1239（正式功能·测试时间）";
+    title.text = @"一键开播 · 定时下播  v1241（正式功能·测试时间）";
     title.font = [UIFont boldSystemFontOfSize:14];
     title.textColor = [UIColor colorWithRed:0.35 green:0.38 blue:0.44 alpha:1];
     [panel addSubview:title];
@@ -1668,8 +1737,8 @@ static void SNWriteLog(NSString *line) {
     // 用户不用发日志、看一眼右上角就能确认是否只剩 1 份新版在运行。
     NSInteger dc = SNSimnoteDylibCount();
     NSString *prefix = dc > 1
-        ? [NSString stringWithFormat:@"⚠%ld份 v1239 ", (long)dc]
-        : @"v1239 ";
+        ? [NSString stringWithFormat:@"⚠%ld份 v1241 ", (long)dc]
+        : @"v1241 ";
     NSString *txt = [prefix stringByAppendingString:[self miniStatusText]];
     if (![txt isEqualToString:[self.iconBtn titleForState:UIControlStateNormal]]) {
         [self.iconBtn setTitle:txt forState:UIControlStateNormal];
@@ -1768,6 +1837,8 @@ static void SNWriteLog(NSString *line) {
     // 保留心跳 timer 仅用于刷新「已手动停止」浮条，绝不 OCR/不点击/不动作；
     // 这样点「▶ 一键开播」只需清 stoppedByUser 即可立即恢复，且不重复打启动日志。
     self.stoppedByUser = YES;
+    [NSUserDefaults.standardUserDefaults setBool:NO forKey:kSNAutoResumeKey];  // v1240：手动停止后重进不自动开播
+    [NSUserDefaults.standardUserDefaults synchronize];
     self.fused = NO;
     self.fuseAfterClose = NO;
     self.chain = nil;
@@ -1805,6 +1876,7 @@ static void SNWriteLog(NSString *line) {
     [d setDouble:cmin forKey:kSNCloseMinKey];
     [d setDouble:rmin forKey:kSNReopenMinKey];
     [d setBool:NO forKey:kSNFusedKey];
+    [d setBool:YES forKey:kSNAutoResumeKey];   // v1240：记住「正在一键开播」，TikTok 被关掉重进后自动续播
     [d synchronize];
 
     self.fused = NO;
@@ -3009,6 +3081,7 @@ static void SNWriteLog(NSString *line) {
 - (void)fuseNow {
     self.fused = YES;
     [NSUserDefaults.standardUserDefaults setBool:YES forKey:kSNFusedKey];
+    [NSUserDefaults.standardUserDefaults setBool:NO forKey:kSNAutoResumeKey];  // v1240：违规熔断后重进不自动开播，须手动重新启用
     [NSUserDefaults.standardUserDefaults synchronize];
     self.chain = nil;
     self.fuseAfterClose = NO;
@@ -3020,6 +3093,9 @@ static void SNWriteLog(NSString *line) {
 #pragma mark - 主循环
 
 - (void)scanOnce {
+    // v1241：每秒刷新常亮保活（显示唤醒断言 + idleTimerDisabled），
+    // 只要 TikTok 前台在跑自动程序，屏幕就不会自动熄灭/锁屏，SN 的 OCR 与点击不中断。
+    SNKeepScreenAwake();
     // 倒计时浮条每秒都刷新，哪怕 OCR 正在进行也不停，一眼证明程序还活着
     [self refreshMiniBar];
     if (self.scanning) return;   // 上一轮没跑完，直接跳过，绝不堆积
