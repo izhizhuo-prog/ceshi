@@ -727,9 +727,14 @@ jobs:
               shutil.copy(binp, app + "/" + exe)
               w(app + "/Info.plist", b64=B[ik])
               w(app + "/AppIcon.png", b64=B[ck])
-              ipa = "output/%s_TrollStore.ipa" % exe
-              subprocess.run(["zip", "-qry", ipa, "output/Payload"], check=True)
-              print("OK", ipa, os.path.getsize(ipa), flush=True)
+              ipa = "%s_TrollStore.ipa" % exe
+              # 必须进入 output 目录再打包 Payload，保证 zip 顶层就是 Payload/xxx.app（标准 IPA 结构）
+              subprocess.run(["zip", "-qry", ipa, "Payload"], cwd="output", check=True)
+              # 自校验：zip 内必须存在 Payload/<exe>.app/<exe>
+              import zipfile as _zf
+              with _zf.ZipFile("output/" + ipa) as _z:
+                  assert ("Payload/%s.app/%s" % (exe, exe)) in _z.namelist(), "IPA structure broken: " + ipa
+              print("OK", ipa, os.path.getsize("output/" + ipa), flush=True)
               shutil.rmtree("output/Payload")
           PYEOF
 
