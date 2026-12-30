@@ -394,7 +394,7 @@ static BOOL SNClassOverridesTouches(Class cls) {
 //  TikTok 自动循环开播/下播 + 违规熔断 + 商品讲解（中文界面，文字识别自适应）
 //
 //  【测试版 kSNTestMode = YES】快速验证整条闭环：
-//        点「▶ 一键开播」后 10 秒进入开播 → 开播后 115 分钟（1小时55分）下播 →
+//        点「▶ 一键开播」后 10 秒进入开播 → 开播后每轮随机 90~170 分钟（1小时30分~2小时50分）下播 →
 //        下播后 30 秒循环重开；开播后点一次讲解，之后每 30 分钟讲解一次。测试通过后把 kSNTestMode 改回 NO 即为正式版。
 //
 //  【正式版全套功能 v1229】：①~⑥ 全部功能始终启用，与 kSNTestMode 无关；
@@ -448,7 +448,8 @@ static BOOL SNClassOverridesTouches(Class cls) {
 // v1227：点「讲解」后若 Lynx 偶发未接住（未变「取消讲解/展示中」），等 4 秒自动重试点，最多 5 次，避免干等超时放弃
 static BOOL kSNTestMode            = YES;
 static NSTimeInterval kSNOpenDelay       = 10.0;  // 测试版：点「一键开播」后延迟 10 秒进入开播
-static double kSNTestCloseMin      = 115.0;  // 测试版：开播后 115 分钟（1小时55分）下播
+static double kSNCloseMinLo        = 90.0;   // v1249：每轮下播随机下限 90 分钟（1小时30分）
+static double kSNCloseMinHi        = 170.0;  // v1249：每轮下播随机上限 170 分钟（2小时50分）
 static NSTimeInterval kSNTestReopenSec   = 30.0;  // 测试版：下播后 30 秒循环重开
 static NSTimeInterval kSNTestExplainGap  = 1800.0; // 测试版：开播后点一次讲解，之后每 30 分钟（1800秒）讲解一次
 
@@ -933,8 +934,8 @@ static void SNWriteLog(NSString *line) {
                                                userInfo:nil repeats:YES];
     NSInteger dylibCnt = SNSimnoteDylibCount();
     BOOL hidOK = SNInitHIDSymbols();
-    SNWriteLog(@"【v1248 夜间分时协作 00:30下播→00:32守护关TikTok→06:00守护重开 + 纯数字横条靠左 + 打开即自动开播 + v1234 点击基线】坐标常量 21/21 与真机验证过的 v1234 完全一致、一字未改；snV1234ClickBaseline=YES 点击回归 v1234，仅保留成就弹窗自动关；snAutoStartOnLaunch=YES：打开 TikTok 自启动即自动点「一键开播」；v1248 夜间分时(snNightLimitEnabled=YES)带 2 分钟时间差：00:30 本 dylib 执行下播动作后停手不再开播（不自己关 TikTok），00:32 常驻后台的 SN远程守护 App 强杀关闭 TikTok（避免 00:30 还在播就被关），06:00 守护冷启动 TikTok 触发本 dylib 自动开播；00:35 后若守护离线才由 dylib 兜底 exit(0)；横条默认左上角、只显示纯倒数秒数(直播中显示「下1.46.03」)；面板三行设置保持隐藏");
-    SNWriteLog([NSString stringWithFormat:@"【v1241 正式版全套功能·当前用测试版时间连测】新增常亮保活(持有显示唤醒断言+idleTimerDisabled，自动运行期间屏幕常亮不自动锁屏，配合远程守护的唤醒兜底)+重进自动续播(点过一键开播后，TikTok 被关掉重进 3 秒自动点一键开播恢复循环；手动停止/违规熔断则不自动开)+修复添加商品卡住(v1237 的 dycj 浮层整窗放弃点击改为临时隐藏浮层穿透点击，直播商品集/圆圈/全部添加不再被误拦)+面板精简(隐藏下播时间/重开等待/循环次数三行设置，仅保留开播/停止/日志/采集按钮，默认值不变)+HID真实触摸+讲解未生效自动重试+迷路强制退回主页(回到首页即点+重走)+系统级电量不足弹窗自动点关闭+直播成就弹窗自动点关闭不误熔断+下播激励成就全屏弹窗(新成就已解锁/你的直播，成就/你的直播总时长)自动点关闭不再卡循环+误进付费推广页紧急退回+误进收件箱页紧急退回+新粉丝关注/通知横幅自动关闭不挡按钮+停止全部 全部已启用；时间：10 秒开播 / 115 分钟(1小时55分)下播 / 下播后 30 秒循环重开 / 开播点一次讲解+之后每 30 分钟讲解 / 每 15 分钟查违规，共 %ld 次，点「一键开播」开始(自动关面板)——测稳定后把 kSNTestMode 改回 NO 即切正式版时间%@",
+    SNWriteLog(@"【v1249 每轮下播随机90~170分(1小时30分~2小时50分) + 夜间分时00:30下播→00:32守护关TikTok→06:00守护重开 + 纯数字横条靠左 + 打开即自动开播 + v1234 点击基线】坐标常量 21/21 与真机验证过的 v1234 完全一致、一字未改；snV1234ClickBaseline=YES 点击回归 v1234，仅保留成就弹窗自动关；snAutoStartOnLaunch=YES：打开 TikTok 自启动即自动点「一键开播」；v1249 每轮开播重新随机 90~170 分钟下播、时长不固定避免被检测规律(若超过当天00:30仍钳制到00:30)；v1248 夜间分时(snNightLimitEnabled=YES)带 2 分钟时间差：00:30 本 dylib 执行下播动作后停手不再开播（不自己关 TikTok），00:32 常驻后台的 SN远程守护 App 强杀关闭 TikTok（避免 00:30 还在播就被关），06:00 守护冷启动 TikTok 触发本 dylib 自动开播；00:35 后若守护离线才由 dylib 兜底 exit(0)；横条默认左上角、只显示纯倒数秒数(直播中显示「下1.46.03」)；面板三行设置保持隐藏");
+    SNWriteLog([NSString stringWithFormat:@"【v1241 正式版全套功能·当前用测试版时间连测】新增常亮保活(持有显示唤醒断言+idleTimerDisabled，自动运行期间屏幕常亮不自动锁屏，配合远程守护的唤醒兜底)+重进自动续播(点过一键开播后，TikTok 被关掉重进 3 秒自动点一键开播恢复循环；手动停止/违规熔断则不自动开)+修复添加商品卡住(v1237 的 dycj 浮层整窗放弃点击改为临时隐藏浮层穿透点击，直播商品集/圆圈/全部添加不再被误拦)+面板精简(隐藏下播时间/重开等待/循环次数三行设置，仅保留开播/停止/日志/采集按钮，默认值不变)+HID真实触摸+讲解未生效自动重试+迷路强制退回主页(回到首页即点+重走)+系统级电量不足弹窗自动点关闭+直播成就弹窗自动点关闭不误熔断+下播激励成就全屏弹窗(新成就已解锁/你的直播，成就/你的直播总时长)自动点关闭不再卡循环+误进付费推广页紧急退回+误进收件箱页紧急退回+新粉丝关注/通知横幅自动关闭不挡按钮+停止全部 全部已启用；时间：10 秒开播 / 每轮随机 90~170 分钟(1小时30分~2小时50分)下播 / 下播后 30 秒循环重开 / 开播点一次讲解+之后每 30 分钟讲解 / 每 15 分钟查违规，共 %ld 次，点「一键开播」开始(自动关面板)——测稳定后把 kSNTestMode 改回 NO 即切正式版时间%@",
                 (long)self.loopLeft, self.fused ? @"（当前已熔断）" : @""]);
     SNWriteLog(hidOK
         ? @"【HID真实触摸通道就绪】点击改用系统级 IOHIDEvent，iOS 自行生成真实 UITouch，可过 Lynx 底层校验；每步点击会打「HID真实触摸已发」"
@@ -1046,7 +1047,7 @@ static void SNWriteLog(NSString *line) {
     // 左上角标题（带版本号水印，方便肉眼确认装的是不是最新版）
     UILabel *title = [[UILabel alloc] init];
     title.tag = 100;
-    title.text = @"一键开播 · 定时下播  v1248（00:30下播·00:32关·06:00重开）";
+    title.text = @"一键开播 · 随机下播  v1249（90~170分随机·00:30封顶）";
     title.font = [UIFont boldSystemFontOfSize:14];
     title.textColor = [UIColor colorWithRed:0.35 green:0.38 blue:0.44 alpha:1];
     [panel addSubview:title];
@@ -2011,8 +2012,8 @@ static void SNWriteLog(NSString *line) {
     if (kSNTestMode) {
         // 测试版：点「一键开播」后延迟 10 秒再进入开播（防连续操作卡）
         self.pendingOpenDate = [[NSDate date] dateByAddingTimeInterval:kSNOpenDelay];
-        SNWriteLog([NSString stringWithFormat:@"【测试版一键开播】%.0f 秒后进入开播；%.0f 分钟下播；下播后 %.0f 秒循环重开；讲解每 %.0f 秒一次",
-                    kSNOpenDelay, kSNTestCloseMin, kSNTestReopenSec, kSNTestExplainGap]);
+        SNWriteLog([NSString stringWithFormat:@"【v1249 一键开播】%.0f 秒后进入开播；每轮随机 %.0f~%.0f 分钟(1小时30分~2小时50分)下播；下播后 %.0f 秒循环重开；讲解每 %.0f 秒一次",
+                    kSNOpenDelay, kSNCloseMinLo, kSNCloseMinHi, kSNTestReopenSec, kSNTestExplainGap]);
     } else {
         self.pendingOpenDate = nil;
         [self startAdaptiveReopen];
@@ -3399,7 +3400,8 @@ static void SNWriteLog(NSString *line) {
     self.forcedBackHomeUntil = nil;
     self.lastAdaptiveTapTag = nil;
     self.lastTapOcrText = nil;
-    self.nextCloseMin = kSNTestMode ? kSNTestCloseMin : [self defaultCloseTotalMin];
+    // v1249：每轮开播都重新随机 90~170 分钟（1小时30分~2小时50分）下播，时长不固定，避免被系统检测规律
+    self.nextCloseMin = SNRandRange(kSNCloseMinLo, kSNCloseMinHi);
     self.cycleStart = [NSDate date];
     self.nextFireDate = [self.cycleStart dateByAddingTimeInterval:self.nextCloseMin * 60.0];
     // v1247：夜间限制——本轮下播时刻绝不晚于当天 00:30，到点下播并关闭 TikTok
