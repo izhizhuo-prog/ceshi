@@ -525,7 +525,6 @@ static const BOOL snNightLimitEnabled = YES;
 static const NSInteger snNightCloseHour = 0;   // 凌晨 00:30 下播（不关 TikTok）
 static const NSInteger snNightCloseMin  = 30;
 static const NSInteger snNightKillHour  = 0;   // 00:32 守护关闭 TikTok（dylib 关闭兜底从 00:35 起）
-static const NSInteger snNightKillMin   = 32;
 static const NSInteger snNightFallbackMin = 35;
 static const NSInteger snNightOpenHour  = 6;   // 06:00 重新打开 TikTok 并自动开播
 static const NSInteger snNightOpenMin   = 0;
