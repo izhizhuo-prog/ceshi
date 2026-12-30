@@ -5,6 +5,7 @@
 #import <mach-o/dyld.h>
 #import <mach/mach_time.h>
 #import <dlfcn.h>
+#import <stdlib.h>
 
 // 统计进程内加载了几份 simnote dylib（重复注入会导致多个旧版引擎同时抢着点，改新版不生效）
 static NSInteger SNSimnoteDylibCount(void) {
@@ -512,6 +513,56 @@ static const BOOL snAutoStartOnLaunch = YES;
 // v1244：倒计时浮条位置（0=左上 1=右上 2=左下 3=右下），默认 0=左上，
 //   避开右上角其它插件的悬浮球（实测与黄色盾牌悬浮按钮重叠、点浮条会误触）。
 //   长按浮条可循环切换角落，存 NSUserDefaults 记住。
+// v1248：夜间分时协作（带 2 分钟时间差，避免 00:30 还在播就被关掉）：
+//   ① 00:30 本 dylib 执行下播动作（走完 closeChain：点电源→确认结束→关总结页），
+//      下播完成后停手、不再开播、不循环，但【不自己关闭 TikTok】，把完整画面留给守护；
+//   ② 00:32 常驻后台的 SN远程守护 App 强杀关闭 TikTok（见 sn_remote_daemon/main.m 的 closeAt）；
+//   ③ 06:00 守护用 LSApplicationWorkspace 冷启动 TikTok → 本 dylib 打开即自动开播。
+//   dylib 注入在 TikTok 进程内，TikTok 被关后 dylib 随进程消失，无法自己定时重开。
+//   兜底：若守护未在线，00:35~06:00 休眠窗口内 dylib 才自己 exit(0) 关掉 TikTok
+//   （给守护 00:32 留出 3 分钟优先权，保证日志里能明确看到是守护执行的关闭）。
+static const BOOL snNightLimitEnabled = YES;
+static const NSInteger snNightCloseHour = 0;   // 凌晨 00:30 下播（不关 TikTok）
+static const NSInteger snNightCloseMin  = 30;
+static const NSInteger snNightKillHour  = 0;   // 00:32 守护关闭 TikTok（dylib 关闭兜底从 00:35 起）
+static const NSInteger snNightKillMin   = 32;
+static const NSInteger snNightFallbackMin = 35;
+static const NSInteger snNightOpenHour  = 6;   // 06:00 重新打开 TikTok 并自动开播
+static const NSInteger snNightOpenMin   = 0;
+
+// 本地时区「当天 00:30 / 06:00 时刻」与「当前是否在休眠窗口 [00:30, 06:00)」
+static NSDate *SNNextNightCloseDate(void) {
+    NSCalendar *cal = [NSCalendar currentCalendar];
+    NSDate *now = [NSDate date];
+    NSDateComponents *c = [cal components:(NSCalendarUnitYear | NSCalendarUnitMonth | NSCalendarUnitDay |
+                                           NSCalendarUnitHour | NSCalendarUnitMinute | NSCalendarUnitSecond)
+                                 fromDate:now];
+    c.hour = snNightCloseHour;
+    c.minute = snNightCloseMin;
+    c.second = 0;
+    NSDate *d = [cal dateFromComponents:c];
+    if ([d timeIntervalSinceDate:now] <= 0) {
+        d = [cal dateByAddingUnit:NSCalendarUnitDay value:1 toDate:d options:0];
+    }
+    return d;
+}
+static BOOL SNInNightSleepWindow(void) {
+    NSCalendar *cal = [NSCalendar currentCalendar];
+    NSDateComponents *c = [cal components:(NSCalendarUnitHour | NSCalendarUnitMinute) fromDate:[NSDate date]];
+    NSInteger m = c.hour * 60 + c.minute;
+    return m >= (snNightCloseHour * 60 + snNightCloseMin) &&
+           m <  (snNightOpenHour  * 60 + snNightOpenMin);
+}
+// 守护离线兜底：00:35~06:00 仍未关 TikTok 时，dylib 才自己 exit(0)；
+//   00:30~00:35 之间绝不自己关，确保「00:30 下播动作走完、00:32 由守护关闭」的时间差。
+static BOOL SNInNightKillFallback(void) {
+    NSCalendar *cal = [NSCalendar currentCalendar];
+    NSDateComponents *c = [cal components:(NSCalendarUnitHour | NSCalendarUnitMinute) fromDate:[NSDate date]];
+    NSInteger m = c.hour * 60 + c.minute;
+    return m >= (snNightKillHour * 60 + snNightFallbackMin) &&
+           m <  (snNightOpenHour * 60 + snNightOpenMin);
+}
+
 static NSString * const kSNMiniBarPosKey = @"sn_minibar_pos";
 static NSString * const kSNMiniBarPosResetKey = @"sn_minibar_pos_reset_v1246"; // 升级到 v1246 时强制回到左上，避免之前长按换角留在右侧撞其它插件
 static BOOL snLongPressFired = NO;   // 长按移位后抑制随后的 togglePanel 误触
@@ -883,7 +934,7 @@ static void SNWriteLog(NSString *line) {
                                                userInfo:nil repeats:YES];
     NSInteger dylibCnt = SNSimnoteDylibCount();
     BOOL hidOK = SNInitHIDSymbols();
-    SNWriteLog(@"【v1246 纯数字横条靠左 + 打开即自动开播 + v1234 点击基线】坐标常量 21/21 与真机验证过的 v1234 完全一致、一字未改；默认关闭 v1235~v1241 中会额外触发点击/拟人滑动/临时隐藏 dycj 浮层的分支(snV1234ClickBaseline=YES)，点击行为回归 v1234，仅保留 v1237 成就弹窗自动关闭修复(新成就已解锁/你的直播总时长/此刻！→点底部「关闭」)；snAutoStartOnLaunch=YES：打开 TikTok 自启动即自动点「一键开播」，无需手动点、无需远程守护配合，配合远程守护重启即实现「远程重启→自动开播」全链路，违规熔断后为安全不自动开；v1246 横条默认左上角、只显示纯倒数秒数(直播中显示「下1.46.03」)，去掉版本号/测字/状态文字/点此开播、宽约 38~78，绝不伸到右边其它插件悬浮球，长按可换角；面板三行设置(下播时间/重开等待/循环次数)保持隐藏");
+    SNWriteLog(@"【v1248 夜间分时协作 00:30下播→00:32守护关TikTok→06:00守护重开 + 纯数字横条靠左 + 打开即自动开播 + v1234 点击基线】坐标常量 21/21 与真机验证过的 v1234 完全一致、一字未改；snV1234ClickBaseline=YES 点击回归 v1234，仅保留成就弹窗自动关；snAutoStartOnLaunch=YES：打开 TikTok 自启动即自动点「一键开播」；v1248 夜间分时(snNightLimitEnabled=YES)带 2 分钟时间差：00:30 本 dylib 执行下播动作后停手不再开播（不自己关 TikTok），00:32 常驻后台的 SN远程守护 App 强杀关闭 TikTok（避免 00:30 还在播就被关），06:00 守护冷启动 TikTok 触发本 dylib 自动开播；00:35 后若守护离线才由 dylib 兜底 exit(0)；横条默认左上角、只显示纯倒数秒数(直播中显示「下1.46.03」)；面板三行设置保持隐藏");
     SNWriteLog([NSString stringWithFormat:@"【v1241 正式版全套功能·当前用测试版时间连测】新增常亮保活(持有显示唤醒断言+idleTimerDisabled，自动运行期间屏幕常亮不自动锁屏，配合远程守护的唤醒兜底)+重进自动续播(点过一键开播后，TikTok 被关掉重进 3 秒自动点一键开播恢复循环；手动停止/违规熔断则不自动开)+修复添加商品卡住(v1237 的 dycj 浮层整窗放弃点击改为临时隐藏浮层穿透点击，直播商品集/圆圈/全部添加不再被误拦)+面板精简(隐藏下播时间/重开等待/循环次数三行设置，仅保留开播/停止/日志/采集按钮，默认值不变)+HID真实触摸+讲解未生效自动重试+迷路强制退回主页(回到首页即点+重走)+系统级电量不足弹窗自动点关闭+直播成就弹窗自动点关闭不误熔断+下播激励成就全屏弹窗(新成就已解锁/你的直播，成就/你的直播总时长)自动点关闭不再卡循环+误进付费推广页紧急退回+误进收件箱页紧急退回+新粉丝关注/通知横幅自动关闭不挡按钮+停止全部 全部已启用；时间：10 秒开播 / 115 分钟(1小时55分)下播 / 下播后 30 秒循环重开 / 开播点一次讲解+之后每 30 分钟讲解 / 每 15 分钟查违规，共 %ld 次，点「一键开播」开始(自动关面板)——测稳定后把 kSNTestMode 改回 NO 即切正式版时间%@",
                 (long)self.loopLeft, self.fused ? @"（当前已熔断）" : @""]);
     SNWriteLog(hidOK
@@ -911,6 +962,17 @@ static void SNWriteLog(NSString *line) {
     if (!snAutoStartOnLaunch || self.fused) {
         SNWriteLog([NSString stringWithFormat:@"【v1243 自启动】未开启自启动或上次违规熔断（snAutoStartOnLaunch=%d, fused=%d），等待手动点「一键开播」",
                     snAutoStartOnLaunch, self.fused]);
+        return;
+    }
+    // v1248：00:30~06:00 夜间休眠窗口内被误拉起时，不自动开播；
+    //   00:30~00:35 停手待守护 00:32 关闭，00:35 后守护仍未关才自己兜底 exit(0)
+    if (snNightLimitEnabled && SNInNightSleepWindow()) {
+        SNWriteLog(@"【v1248 夜间休眠】当前 00:30~06:00 休眠窗口，不自动开播，等守护 00:32 关闭、06:00 重开");
+        if (SNInNightKillFallback()) {
+            SNWriteLog(@"【v1248 兜底】已过 00:35 守护仍未关闭 TikTok，dylib 自行关闭");
+            dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(1.0 * NSEC_PER_SEC)),
+                           dispatch_get_main_queue(), ^{ exit(0); });
+        }
         return;
     }
     SNWriteLog(@"【v1243 自启动开播】打开 TikTok 自动开播已开启，3 秒后自动点「一键开播」（无需手动点、无需远程指令）");
@@ -985,7 +1047,7 @@ static void SNWriteLog(NSString *line) {
     // 左上角标题（带版本号水印，方便肉眼确认装的是不是最新版）
     UILabel *title = [[UILabel alloc] init];
     title.tag = 100;
-    title.text = @"一键开播 · 定时下播  v1246（纯数字横条+自启动开播）";
+    title.text = @"一键开播 · 定时下播  v1248（00:30下播·00:32关·06:00重开）";
     title.font = [UIFont boldSystemFontOfSize:14];
     title.textColor = [UIColor colorWithRed:0.35 green:0.38 blue:0.44 alpha:1];
     [panel addSubview:title];
@@ -3167,6 +3229,17 @@ static void SNWriteLog(NSString *line) {
     // 熔断或用户点「■ 停止全部」：只刷浮条，绝不 OCR、绝不点任何东西
     if (self.fused || self.stoppedByUser) return;
 
+    // v1248：夜间 00:30~06:00 休眠窗口——绝不在休眠时段循环开播；
+    //   00:30~00:35 停手不下播链（给 00:30 下播动作走完、00:32 守护关 TikTok 的时间差），
+    //   00:35 后守护仍未在线才兜底关闭 TikTok；06:00 由守护重开后再自动开播
+    if (snNightLimitEnabled && SNInNightSleepWindow() && self.chain.count == 0) {
+        if (SNInNightKillFallback()) {
+            SNWriteLog(@"【v1248 夜间兜底】已过 00:35 守护仍未关 TikTok，dylib 自行关闭等待 06:00 重开");
+            exit(0);
+        }
+        return;
+    }
+
     // v1231：系统级「电池电量不足」弹窗探测（纯读电量，不 OCR，开销极低）。
     // 电量跌破 20/10/5% 档位时 iOS 必弹系统弹窗，它模态挡住所有触摸会导致卡屏；
     // 首次运行只记录档位不点，之后每次跨档下降延迟 1.2 秒点弹窗左「关闭」。
@@ -3330,6 +3403,14 @@ static void SNWriteLog(NSString *line) {
     self.nextCloseMin = kSNTestMode ? kSNTestCloseMin : [self defaultCloseTotalMin];
     self.cycleStart = [NSDate date];
     self.nextFireDate = [self.cycleStart dateByAddingTimeInterval:self.nextCloseMin * 60.0];
+    // v1247：夜间限制——本轮下播时刻绝不晚于当天 00:30，到点下播并关闭 TikTok
+    if (snNightLimitEnabled) {
+        NSDate *cap = SNNextNightCloseDate();
+        if ([cap timeIntervalSinceDate:self.nextFireDate] < 0) {
+            self.nextFireDate = cap;
+            SNWriteLog(@"【v1247 夜间限制】本轮下播被钳制到凌晨 00:30（到点下播并关闭 TikTok，06:00 由守护重开）");
+        }
+    }
     self.nextIsClose = YES;
     self.explainPhase = 0;
     self.explainEnterTime = nil;
@@ -3626,6 +3707,15 @@ static void SNWriteLog(NSString *line) {
         [self resetExplainState];
         if (self.loopLeft > 0) {
             self.loopLeft -= 1;   // 仅本次运行内递减，不写盘；重开软件自动回到 99 次
+        }
+        // v1248：夜间 00:30 这次下播完成后停手、不再循环开播，但【不关闭 TikTok】，
+        //   留出时间差让 00:32 的守护去强杀关闭；06:00 由守护重开后自动开播
+        if (snNightLimitEnabled && SNInNightSleepWindow()) {
+            self.nextIsClose = NO;
+            self.nextFireDate = nil;
+            SNWriteLog(@"【v1248 夜间下播完成】00:30 已下播并停手（不再开播），等待守护 00:32 关闭 TikTok、06:00 重开");
+            [self refreshPanelInfo];
+            return;
         }
         if (self.loopLeft <= 0) {
             self.nextIsClose = NO;
