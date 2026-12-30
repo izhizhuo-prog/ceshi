@@ -513,15 +513,22 @@ static const BOOL snAutoStartOnLaunch = YES;
 //   避开右上角其它插件的悬浮球（实测与黄色盾牌悬浮按钮重叠、点浮条会误触）。
 //   长按浮条可循环切换角落，存 NSUserDefaults 记住。
 static NSString * const kSNMiniBarPosKey = @"sn_minibar_pos";
+static NSString * const kSNMiniBarPosResetKey = @"sn_minibar_pos_reset_v1246"; // 升级到 v1246 时强制回到左上，避免之前长按换角留在右侧撞其它插件
 static BOOL snLongPressFired = NO;   // 长按移位后抑制随后的 togglePanel 误触
 static NSInteger SNMiniBarCorner(void) {
-    NSInteger c = [NSUserDefaults.standardUserDefaults integerForKey:kSNMiniBarPosKey];
+    NSUserDefaults *d = NSUserDefaults.standardUserDefaults;
+    if (![d boolForKey:kSNMiniBarPosResetKey]) {
+        [d setInteger:0 forKey:kSNMiniBarPosKey];   // v1246：重置到左上（靠左）
+        [d setBool:YES forKey:kSNMiniBarPosResetKey];
+        [d synchronize];
+    }
+    NSInteger c = [d integerForKey:kSNMiniBarPosKey];
     if (c < 0 || c > 3) c = 0;
     return c;
 }
 static CGRect SNMiniBarFrame(CGFloat w, CGFloat h, CGFloat bw) {
     NSInteger c = SNMiniBarCorner();
-    CGFloat x = (c == 1 || c == 3) ? (w - bw - 12) : 12;
+    CGFloat x = (c == 1 || c == 3) ? (w - bw - 12) : 8;   // 靠左贴边 x=8，绝不伸到右边其它插件悬浮球
     CGFloat y = (c >= 2) ? (h - 60) : (h * 0.22);
     return CGRectMake(x, y, bw, 28);
 }
@@ -876,7 +883,7 @@ static void SNWriteLog(NSString *line) {
                                                userInfo:nil repeats:YES];
     NSInteger dylibCnt = SNSimnoteDylibCount();
     BOOL hidOK = SNInitHIDSymbols();
-    SNWriteLog(@"【v1245 横条极简靠左 + 打开即自动开播 + v1234 点击基线】坐标常量 21/21 与真机验证过的 v1234 完全一致、一字未改；默认关闭 v1235~v1241 中会额外触发点击/拟人滑动/临时隐藏 dycj 浮层的分支(snV1234ClickBaseline=YES)，点击行为回归 v1234，仅保留 v1237 成就弹窗自动关闭修复(新成就已解锁/你的直播总时长/此刻！→点底部「关闭」)；snAutoStartOnLaunch=YES：打开 TikTok 自启动即自动点「一键开播」，无需手动点、无需远程守护配合，配合远程守护重启即实现「远程重启→自动开播」全链路，违规熔断后为安全不自动开；v1245 横条默认左上角、去掉版本号/测字/剩余次数/倒计时，仅留 2~5 字状态、宽约 58~110，绝不伸到右边其它插件悬浮球，长按可换角");
+    SNWriteLog(@"【v1246 纯数字横条靠左 + 打开即自动开播 + v1234 点击基线】坐标常量 21/21 与真机验证过的 v1234 完全一致、一字未改；默认关闭 v1235~v1241 中会额外触发点击/拟人滑动/临时隐藏 dycj 浮层的分支(snV1234ClickBaseline=YES)，点击行为回归 v1234，仅保留 v1237 成就弹窗自动关闭修复(新成就已解锁/你的直播总时长/此刻！→点底部「关闭」)；snAutoStartOnLaunch=YES：打开 TikTok 自启动即自动点「一键开播」，无需手动点、无需远程守护配合，配合远程守护重启即实现「远程重启→自动开播」全链路，违规熔断后为安全不自动开；v1246 横条默认左上角、只显示纯倒数秒数(直播中显示「下1.46.03」)，去掉版本号/测字/状态文字/点此开播、宽约 38~78，绝不伸到右边其它插件悬浮球，长按可换角；面板三行设置(下播时间/重开等待/循环次数)保持隐藏");
     SNWriteLog([NSString stringWithFormat:@"【v1241 正式版全套功能·当前用测试版时间连测】新增常亮保活(持有显示唤醒断言+idleTimerDisabled，自动运行期间屏幕常亮不自动锁屏，配合远程守护的唤醒兜底)+重进自动续播(点过一键开播后，TikTok 被关掉重进 3 秒自动点一键开播恢复循环；手动停止/违规熔断则不自动开)+修复添加商品卡住(v1237 的 dycj 浮层整窗放弃点击改为临时隐藏浮层穿透点击，直播商品集/圆圈/全部添加不再被误拦)+面板精简(隐藏下播时间/重开等待/循环次数三行设置，仅保留开播/停止/日志/采集按钮，默认值不变)+HID真实触摸+讲解未生效自动重试+迷路强制退回主页(回到首页即点+重走)+系统级电量不足弹窗自动点关闭+直播成就弹窗自动点关闭不误熔断+下播激励成就全屏弹窗(新成就已解锁/你的直播，成就/你的直播总时长)自动点关闭不再卡循环+误进付费推广页紧急退回+误进收件箱页紧急退回+新粉丝关注/通知横幅自动关闭不挡按钮+停止全部 全部已启用；时间：10 秒开播 / 115 分钟(1小时55分)下播 / 下播后 30 秒循环重开 / 开播点一次讲解+之后每 30 分钟讲解 / 每 15 分钟查违规，共 %ld 次，点「一键开播」开始(自动关面板)——测稳定后把 kSNTestMode 改回 NO 即切正式版时间%@",
                 (long)self.loopLeft, self.fused ? @"（当前已熔断）" : @""]);
     SNWriteLog(hidOK
@@ -953,7 +960,7 @@ static void SNWriteLog(NSString *line) {
     icon.layer.borderWidth = 1;
     icon.layer.borderColor = [UIColor colorWithWhite:1 alpha:0.45].CGColor;
     icon.titleLabel.font = [UIFont boldSystemFontOfSize:11];
-    [icon setTitle:@"SN 待机" forState:UIControlStateNormal];
+    [icon setTitle:@"0" forState:UIControlStateNormal];   // v1246：起手就是纯秒数，刷新后立刻显示倒计时
     [icon setTitleColor:[UIColor whiteColor] forState:UIControlStateNormal];
     [icon addTarget:self action:@selector(togglePanel) forControlEvents:UIControlEventTouchUpInside];
     // v1244：长按浮条 0.6 秒循环切换角落（左上→右上→左下→右下），避开其它插件悬浮球
@@ -978,7 +985,7 @@ static void SNWriteLog(NSString *line) {
     // 左上角标题（带版本号水印，方便肉眼确认装的是不是最新版）
     UILabel *title = [[UILabel alloc] init];
     title.tag = 100;
-    title.text = @"一键开播 · 定时下播  v1245（横条极简+自启动开播）";
+    title.text = @"一键开播 · 定时下播  v1246（纯数字横条+自启动开播）";
     title.font = [UIFont boldSystemFontOfSize:14];
     title.textColor = [UIColor colorWithRed:0.35 green:0.38 blue:0.44 alpha:1];
     [panel addSubview:title];
@@ -1221,7 +1228,7 @@ static void SNWriteLog(NSString *line) {
     CGFloat h = win.bounds.size.height;
 
     // 常驻倒计时浮条：默认左上（避开右上角其它插件悬浮球），长按可换角落，宽高由 refreshMiniBar 按文字自适应
-    self.iconBtn.frame = SNMiniBarFrame(w, h, 134);
+    self.iconBtn.frame = SNMiniBarFrame(w, h, 46);
 
     // 面板：居中，宽 w-40，高 400（v1238 隐藏三行设置后大幅收窄，只留状态 + 开播/停止按钮 + 采集开关 + 诊断 + 日志入口）
     CGFloat pw = w - 40;
@@ -1736,25 +1743,34 @@ static void SNWriteLog(NSString *line) {
     return @"已停止\n点「▶ 一键开播」再次开始";
 }
 
-// v1245：收起态胶囊浮条极简短文案（去掉版本号/「测」字/剩余次数/倒计时，
-//   只留 2~5 字状态，靠左上不和右边其它插件悬浮球重叠，也不干扰自动落点）。
+// v1246：收起态横条只显示数字——
+//   直播中显示「下1.46.03」(下 + 时.分.秒)，其它一切状态只显示倒计时秒数(纯数字)，
+//   不显示版本号/「测」/「SN待机」/「点此开播」/「直播中」等任何文字，靠左上避免与其它插件重叠。
 - (NSString *)miniStatusText {
-    if (self.stoppedByUser) return @"已停止";
-    if (self.fused) return @"已熔断";
-    if (self.pendingOpenDate) return @"即将开播";
-    if (self.adaptiveMode) return @"自动中";
-    if (self.explainPhase > 0) return @"讲解中";
-    if (self.chain.count > 0) return @"下播中";
-    if (self.nextIsClose && self.nextFireDate) return @"直播中";
-    if (self.loopLeft > 0 && self.nextFireDate) return @"待开播";
-    return @"SN 待机";
+    NSDate *now = [NSDate date];
+    // 直播中：距下播倒计时 → 「下1.46.03」
+    if (self.nextIsClose && self.nextFireDate) {
+        NSTimeInterval remain = [self.nextFireDate timeIntervalSinceDate:now];
+        if (remain < 0) remain = 0;
+        long total = (long)ceil(remain);
+        long hh = total / 3600;
+        long mm = (total % 3600) / 60;
+        long ss = total % 60;
+        return [NSString stringWithFormat:@"下%ld.%02ld.%02ld", hh, mm, ss];
+    }
+    // 其余所有状态（待机/即将开播/自动中/讲解中/下播中/待开播/停止/熔断）：
+    //   只显示距下一次开播(或重开)的倒计时秒数，纯数字，没有目标就显示 0
+    NSDate *target = self.pendingOpenDate ?: (self.loopLeft > 0 ? self.nextFireDate : nil);
+    NSTimeInterval remain = target ? [target timeIntervalSinceDate:now] : 0;
+    if (remain < 0) remain = 0;
+    return [NSString stringWithFormat:@"%ld", (long)ceil(remain)];
 }
 
 // 每秒刷新胶囊浮条文字与自适应宽度（心跳里调用，纯 UI，不抓屏不 OCR）
 - (void)refreshMiniBar {
     if (!self.iconBtn || self.iconBtn.hidden) return;
-    // v1245：横条不再显示版本号/「测」/剩余次数；仅重复注入多个 dylib 时打「⚠N份」并标红提示，
-    //   正常只显示极简状态（2~5字），宽约 70~90，靠左上绝不伸到右边其它插件悬浮球。
+    // v1246：横条只显示秒数或「下1.46.03」，绝不显示版本号/测字/状态文字；
+    //   仅重复注入多个 dylib 时暂打「⚠N份」标红提示，正常只有纯数字，宽约 40~76，靠左上。
     NSInteger dc = SNSimnoteDylibCount();
     NSString *prefix = dc > 1
         ? [NSString stringWithFormat:@"⚠%ld份 ", (long)dc]
@@ -1763,9 +1779,9 @@ static void SNWriteLog(NSString *line) {
     if (![txt isEqualToString:[self.iconBtn titleForState:UIControlStateNormal]]) {
         [self.iconBtn setTitle:txt forState:UIControlStateNormal];
     }
-    CGFloat bw = [txt sizeWithAttributes:@{NSFontAttributeName: self.iconBtn.titleLabel.font}].width + 18;
-    if (bw < 58) bw = 58;
-    if (bw > 110) bw = 110;
+    CGFloat bw = [txt sizeWithAttributes:@{NSFontAttributeName: self.iconBtn.titleLabel.font}].width + 14;
+    if (bw < 38) bw = 38;
+    if (bw > 78) bw = 78;
     UIView *sup = self.iconBtn.superview;
     CGFloat w = sup ? sup.bounds.size.width : [UIScreen mainScreen].bounds.size.width;
     CGFloat h = sup ? sup.bounds.size.height : [UIScreen mainScreen].bounds.size.height;
