@@ -530,6 +530,14 @@ static const NSInteger snNightFallbackMin = 35;
 static const NSInteger snNightOpenHour  = 6;   // 06:00 重新打开 TikTok 并自动开播
 static const NSInteger snNightOpenMin   = 0;
 
+// v1250：零 GMV 提前下播——播满 1 小时，若 OCR 检测到「归因 GMV 0.00」（1 小时零成交），
+//   立即提前下播，下播后等 10 分钟再重开，不干耗满随机 90~170 分钟。
+//   注意：归因 GMV 通常在下播后「直播中心」总结页出现，直播中是否可见取决于主播端数据看板；
+//   抓不到就自动不触发，完全不影响原有随机时长下播，安全无副作用。
+static const BOOL snZeroGmvAutoClose = YES;
+static NSTimeInterval snZeroGmvCheckAfterSec = 3600.0; // 播满 1 小时（3600 秒）后开始检测
+static NSTimeInterval snZeroGmvReopenSec     = 600.0;  // 零 GMV 下播后等 10 分钟重开
+
 // 本地时区「当天 00:30 / 06:00 时刻」与「当前是否在休眠窗口 [00:30, 06:00)」
 static NSDate *SNNextNightCloseDate(void) {
     NSCalendar *cal = [NSCalendar currentCalendar];
@@ -561,6 +569,49 @@ static BOOL SNInNightKillFallback(void) {
     NSInteger m = c.hour * 60 + c.minute;
     return m >= (snNightKillHour * 60 + snNightFallbackMin) &&
            m <  (snNightOpenHour * 60 + snNightOpenMin);
+}
+
+// v1250：从 OCR items 判断「归因 GMV」是否显示 0.00（讲解商品页数据看板，1 小时零成交）。
+//   页面图鉴实测：讲解商品时直播间页含「归因 GMV」标签(x≈0.126,y≈0.478)，金额在其同列上下邻近；
+//   达人中心/总结页也是「归因 GMV」与 $0.00 同列邻近（y 差约 0.03~0.04）。
+//   只认「归因GMV」标签（不认「归因成交件数」以免取错行），且邻近金额明确为 0 才返回 YES，
+//   宁可漏判也绝不误判提前下播。
+static BOOL SNZeroGmvDetected(NSArray<NSDictionary *> *items) {
+    CGRect labelBox = CGRectZero;
+    BOOL hasGmvLabel = NO;
+    for (NSDictionary *it in items) {
+        NSString *t = it[@"text"] ?: @"";
+        NSString *flat = [[t stringByReplacingOccurrencesOfString:@" " withString:@""]
+                          stringByReplacingOccurrencesOfString:@"　" withString:@""];
+        if ([flat containsString:@"归因GMV"]) {
+            labelBox = [it[@"box"] CGRectValue];
+            hasGmvLabel = YES;
+            // OCR 把标签和金额粘成一条（如「归因GMV$0.00」「归因GMV0.00」）时，直接判零成交
+            NSString *num = [[flat stringByReplacingOccurrencesOfString:@"归因GMV" withString:@""]
+                             stringByReplacingOccurrencesOfString:@"＄" withString:@"$"];
+            if ([num isEqualToString:@"$0.00"] || [num isEqualToString:@"0.00"] ||
+                [num isEqualToString:@"$0"] || [num isEqualToString:@"0"]) return YES;
+            break;
+        }
+    }
+    if (!hasGmvLabel) return NO;
+    CGFloat lx = CGRectGetMidX(labelBox), ly = CGRectGetMidY(labelBox);
+    for (NSDictionary *it in items) {
+        NSString *t = it[@"text"] ?: @"";
+        NSString *flat = [[[[[t stringByReplacingOccurrencesOfString:@" " withString:@""]
+                             stringByReplacingOccurrencesOfString:@"　" withString:@""]
+                            stringByReplacingOccurrencesOfString:@"," withString:@""]
+                           stringByReplacingOccurrencesOfString:@"＄" withString:@"$"]
+                          stringByReplacingOccurrencesOfString:@"¥" withString:@"$"];
+        BOOL isZero = [flat isEqualToString:@"$0.00"] || [flat isEqualToString:@"0.00"] ||
+                      [flat isEqualToString:@"$0.0"]  || [flat isEqualToString:@"0.0"] ||
+                      [flat isEqualToString:@"$0"]    || [flat isEqualToString:@"0"];
+        if (!isZero) continue;
+        CGRect b = [it[@"box"] CGRectValue];
+        CGFloat x = CGRectGetMidX(b), y = CGRectGetMidY(b);
+        if (fabs(y - ly) <= 0.07 && fabs(x - lx) <= 0.18) return YES;
+    }
+    return NO;
 }
 
 static NSString * const kSNMiniBarPosKey = @"sn_minibar_pos";
@@ -833,6 +884,8 @@ static void SNWriteLog(NSString *line) {
 @property (nonatomic, assign) NSInteger loopLeft;          // 剩余循环次数（默认 99，每轮减 1）
 @property (nonatomic, assign) double    nextCloseMin;      // 本轮实际下播总分钟（开播成功时锁定，避免随机漂移）
 @property (nonatomic, assign) double    nextReopenMin;     // 本轮实际重开等待分钟（下播完成时锁定）
+@property (nonatomic, strong) NSDate  *lastGmvScanTime;    // v1250：上次 0 GMV 检测时刻（节流）
+@property (nonatomic, assign) BOOL     zeroGmvCutShort;    // v1250：本轮是否因 0 GMV 提前下播（下播后改用 10 分钟重开）
 // 商品讲解子流程：0=空闲, 1=待点购物袋, 2=待点序号1「取消讲解」(仅重复), 3=待点序号1「讲解」, 4=待点空白处收起
 @property (nonatomic, assign) NSInteger explainPhase;
 @property (nonatomic, assign) BOOL     explainFirstDone;   // 本轮直播首次讲解是否已完成（决定下次是否「重复讲解」）
@@ -934,7 +987,7 @@ static void SNWriteLog(NSString *line) {
                                                userInfo:nil repeats:YES];
     NSInteger dylibCnt = SNSimnoteDylibCount();
     BOOL hidOK = SNInitHIDSymbols();
-    SNWriteLog(@"【v1249 每轮下播随机90~170分(1小时30分~2小时50分) + 夜间分时00:30下播→00:32守护关TikTok→06:00守护重开 + 纯数字横条靠左 + 打开即自动开播 + v1234 点击基线】坐标常量 21/21 与真机验证过的 v1234 完全一致、一字未改；snV1234ClickBaseline=YES 点击回归 v1234，仅保留成就弹窗自动关；snAutoStartOnLaunch=YES：打开 TikTok 自启动即自动点「一键开播」；v1249 每轮开播重新随机 90~170 分钟下播、时长不固定避免被检测规律(若超过当天00:30仍钳制到00:30)；v1248 夜间分时(snNightLimitEnabled=YES)带 2 分钟时间差：00:30 本 dylib 执行下播动作后停手不再开播（不自己关 TikTok），00:32 常驻后台的 SN远程守护 App 强杀关闭 TikTok（避免 00:30 还在播就被关），06:00 守护冷启动 TikTok 触发本 dylib 自动开播；00:35 后若守护离线才由 dylib 兜底 exit(0)；横条默认左上角、只显示纯倒数秒数(直播中显示「下1.46.03」)；面板三行设置保持隐藏");
+    SNWriteLog(@"【v1250 零GMV提前下播(播满1小时归因GMV=0.00→提前下播·等10分钟重开) + 每轮下播随机90~170分(1小时30分~2小时50分) + 夜间分时00:30下播→00:32守护关TikTok→06:00守护重开 + 纯数字横条靠左 + 打开即自动开播 + v1234 点击基线】坐标常量 21/21 与真机验证过的 v1234 完全一致、一字未改；snV1234ClickBaseline=YES 点击回归 v1234，仅保留成就弹窗自动关；snAutoStartOnLaunch=YES：打开 TikTok 自启动即自动点「一键开播」；v1249 每轮开播重新随机 90~170 分钟下播、时长不固定避免被检测规律(若超过当天00:30仍钳制到00:30)；v1248 夜间分时(snNightLimitEnabled=YES)带 2 分钟时间差：00:30 本 dylib 执行下播动作后停手不再开播（不自己关 TikTok），00:32 常驻后台的 SN远程守护 App 强杀关闭 TikTok（避免 00:30 还在播就被关），06:00 守护冷启动 TikTok 触发本 dylib 自动开播；00:35 后若守护离线才由 dylib 兜底 exit(0)；横条默认左上角、只显示纯倒数秒数(直播中显示「下1.46.03」)；面板三行设置保持隐藏；v1250 零GMV检测(snZeroGmvAutoClose=YES)：播满1小时后每60秒全屏OCR看「归因GMV」标签邻近金额是否0.00，命中即提前下播并等10分钟重开，抓不到则不触发、不影响随机下播");
     SNWriteLog([NSString stringWithFormat:@"【v1241 正式版全套功能·当前用测试版时间连测】新增常亮保活(持有显示唤醒断言+idleTimerDisabled，自动运行期间屏幕常亮不自动锁屏，配合远程守护的唤醒兜底)+重进自动续播(点过一键开播后，TikTok 被关掉重进 3 秒自动点一键开播恢复循环；手动停止/违规熔断则不自动开)+修复添加商品卡住(v1237 的 dycj 浮层整窗放弃点击改为临时隐藏浮层穿透点击，直播商品集/圆圈/全部添加不再被误拦)+面板精简(隐藏下播时间/重开等待/循环次数三行设置，仅保留开播/停止/日志/采集按钮，默认值不变)+HID真实触摸+讲解未生效自动重试+迷路强制退回主页(回到首页即点+重走)+系统级电量不足弹窗自动点关闭+直播成就弹窗自动点关闭不误熔断+下播激励成就全屏弹窗(新成就已解锁/你的直播，成就/你的直播总时长)自动点关闭不再卡循环+误进付费推广页紧急退回+误进收件箱页紧急退回+新粉丝关注/通知横幅自动关闭不挡按钮+停止全部 全部已启用；时间：10 秒开播 / 每轮随机 90~170 分钟(1小时30分~2小时50分)下播 / 下播后 30 秒循环重开 / 开播点一次讲解+之后每 30 分钟讲解 / 每 15 分钟查违规，共 %ld 次，点「一键开播」开始(自动关面板)——测稳定后把 kSNTestMode 改回 NO 即切正式版时间%@",
                 (long)self.loopLeft, self.fused ? @"（当前已熔断）" : @""]);
     SNWriteLog(hidOK
@@ -1047,7 +1100,7 @@ static void SNWriteLog(NSString *line) {
     // 左上角标题（带版本号水印，方便肉眼确认装的是不是最新版）
     UILabel *title = [[UILabel alloc] init];
     title.tag = 100;
-    title.text = @"一键开播 · 随机下播  v1249（90~170分随机·00:30封顶）";
+    title.text = @"一键开播 · 随机下播  v1250（零GMV提前下播·90~170分随机）";
     title.font = [UIFont boldSystemFontOfSize:14];
     title.textColor = [UIColor colorWithRed:0.35 green:0.38 blue:0.44 alpha:1];
     [panel addSubview:title];
@@ -3281,9 +3334,14 @@ static void SNWriteLog(NSString *line) {
     BOOL explainActive = self.explainPhase > 0;
     BOOL dueExplain = !chainActive && !self.adaptiveMode &&
         self.nextExplainDate && [now timeIntervalSinceDate:self.nextExplainDate] >= 0;
+    // v1250：零 GMV 巡检——播满 1 小时后、直播中、非下播链/自适应，每 60 秒全屏 OCR 一次看「归因 GMV」是否 0.00
+    BOOL dueGmvCheck = snZeroGmvAutoClose && !chainActive && !self.adaptiveMode &&
+        self.nextIsClose && self.cycleStart && !self.zeroGmvCutShort && !SNInNightSleepWindow() &&
+        [now timeIntervalSinceDate:self.cycleStart] >= snZeroGmvCheckAfterSec &&
+        (!self.lastGmvScanTime || [now timeIntervalSinceDate:self.lastGmvScanTime] >= 60.0);
 
     // 平时：没到违规/电量低巡检、没到开关播时间、也没讲解任务、也没开采集 → 完全不 OCR，不占资源
-    if (!chainActive && !dueViolation && !dueLowScan && !dueFire && !explainActive && !dueExplain && !self.collectMode) return;
+    if (!chainActive && !dueViolation && !dueLowScan && !dueFire && !explainActive && !dueExplain && !dueGmvCheck && !self.collectMode) return;
 
     // 自适应重开 / 商品讲解 / 页面采集时每 2 秒 OCR 一次，避免老 iPhone 连续抓屏卡顿
     if ((self.adaptiveMode || explainActive || self.collectMode) && self.lastScanTime &&
@@ -3291,13 +3349,14 @@ static void SNWriteLog(NSString *line) {
     self.lastScanTime = now;
 
     // 只有「空闲 + 违规/电量低巡检到期 + 没到开关播时间 + 没讲解 + 没开采集」才只扫中间弹窗区；
-    // 执行链或采集时全屏识别按钮，保证采集能记全每一屏的文字和坐标
-    BOOL centerOnly = (!chainActive && !dueFire && !explainActive && !dueExplain && !self.collectMode &&
+    // 执行链或采集或零GMV巡检时全屏识别，保证采集能记全每一屏文字、GMV标签和坐标
+    BOOL centerOnly = (!chainActive && !dueFire && !explainActive && !dueExplain && !dueGmvCheck && !self.collectMode &&
                        (dueViolation || dueLowScan));
     if (centerOnly) {
         if (dueViolation) self.lastViolationScan = now;
         if (dueLowScan) self.lastLowScanTime = now;
     }
+    if (dueGmvCheck) self.lastGmvScanTime = now;
 
     self.scanning = YES;
     @autoreleasepool {
@@ -3416,6 +3475,8 @@ static void SNWriteLog(NSString *line) {
     self.explainPhase = 0;
     self.explainEnterTime = nil;
     self.explainFirstDone = NO;
+    self.zeroGmvCutShort = NO;   // v1250：新一轮开播，清零上轮零GMV标记
+    self.lastGmvScanTime = nil;
     self.nextExplainDate = [[NSDate date] dateByAddingTimeInterval:kSNExplainDelay];
     self.explainStatus = @"开播后即将点商品讲解";
     SNWriteLog([NSString stringWithFormat:@"【%@】已开播并停手：%.0f 分钟后自动下播（循环剩 %ld 次）；%.0f 秒后首次商品讲解",
@@ -3655,6 +3716,26 @@ static void SNWriteLog(NSString *line) {
         return;
     }
 
+    // 3.4) v1250 零 GMV 提前下播：播满 1 小时、直播中、OCR 识别到「归因 GMV 0.00」（1 小时零成交），
+    //      立即提前下播，下播后等 10 分钟重开，不干耗满随机 90~170 分钟。
+    //      只认「归因 GMV」标签 + 邻近纯 0 金额，判定保守；抓不到就不触发、走原随机时长。
+    if (snZeroGmvAutoClose && !self.chain.count && !self.adaptiveMode &&
+        self.nextIsClose && self.cycleStart && !self.zeroGmvCutShort &&
+        !SNInNightSleepWindow() &&
+        [[NSDate date] timeIntervalSinceDate:self.cycleStart] >= snZeroGmvCheckAfterSec &&
+        SNZeroGmvDetected(items)) {
+        self.zeroGmvCutShort = YES;
+        self.lastGmvScanTime = [NSDate date];
+        self.nextFireDate = [NSDate date];   // 立刻到点，避免后续巡检又重复触发
+        [self resetExplainState];
+        self.chain = [self closeChain];
+        self.stepIndex = 0;
+        self.stepEnterTime = [NSDate date];
+        SNWriteLog(@"【v1250 零GMV提前下播】播满1小时且「归因GMV=0.00」（1小时零成交），提前下播，下播后等10分钟重开");
+        [self runCurrentStepWithItems:items text:joined size:size];
+        return;
+    }
+
     // 3.5) 商品讲解子流程（直播中、空闲、且还没到下播时间时执行；下播优先）
     BOOL beforeClose = self.nextIsClose &&
         (!self.nextFireDate || [[NSDate date] timeIntervalSinceDate:self.nextFireDate] < 0);
@@ -3721,14 +3802,20 @@ static void SNWriteLog(NSString *line) {
         if (self.loopLeft <= 0) {
             self.nextIsClose = NO;
             self.nextFireDate = nil;
+            self.zeroGmvCutShort = NO;
             SNWriteLog(@"下播完成，循环次数已用完，已停止");
         } else {
-            NSTimeInterval wait = kSNTestMode ? kSNTestReopenSec : [self defaultReopenWaitMin] * 60.0;
+            // v1250：零 GMV 提前下播 → 等 10 分钟再重开；其余走原测试版 30 秒 / 正式版 1~5 分
+            NSTimeInterval wait = self.zeroGmvCutShort
+                ? snZeroGmvReopenSec
+                : (kSNTestMode ? kSNTestReopenSec : [self defaultReopenWaitMin] * 60.0);
+            BOOL wasZeroGmv = self.zeroGmvCutShort;
+            self.zeroGmvCutShort = NO;
             self.nextReopenMin = wait / 60.0;
             self.nextFireDate = [[NSDate date] dateByAddingTimeInterval:wait];
             self.nextIsClose = NO;
-            SNWriteLog([NSString stringWithFormat:@"下播完成，%.0f 秒后自动循环再开播（循环剩 %ld 次）",
-                        wait, (long)self.loopLeft]);
+            SNWriteLog([NSString stringWithFormat:@"下播完成，%.0f 秒后自动循环再开播（循环剩 %ld 次）%@",
+                        wait, (long)self.loopLeft, wasZeroGmv ? @"【零GMV提前下播·等10分钟】" : @""]);
         }
     }
     [self refreshPanelInfo];
